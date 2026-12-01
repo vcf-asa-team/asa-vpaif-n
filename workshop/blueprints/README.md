@@ -8,10 +8,10 @@ blueprint for running an NVIDIA NIM container directly.
 
 | File | Purpose |
 |---|---|
-| `AI Kubernetes cluster with NVIDIA Run-ai Control Plane.yaml` | **Phase 1** of the Run:ai setup. Creates a Kubernetes cluster (control-plane + general-purpose worker pool, no GPU) and installs a self-hosted NVIDIA Run:ai **control plane**. |
-| `AI Kubernetes cluster with NVIDIA Run-ai.yaml` | **Phase 2** of the Run:ai setup. Creates its own GPU-enabled Kubernetes cluster, installs the GPU Operator, and registers that cluster as a Run:ai **compute cluster** against an existing control plane (from Phase 1). Optionally installs Knative Serving + LeaderWorkerSet so the Run:ai "Inference" workload type works. |
-| `NVIDIA Nemotron-OCR.yaml` | Standalone single-VM blueprint (no Kubernetes). Deploys a GPU-enabled Deep Learning VM that runs NVIDIA's Nemotron-OCR NIM container directly via Docker. See [NVIDIA Nemotron-OCR VM](#nvidia-nemotron-ocr-vm) below. |
-| `Deploy Model Endpoint.yaml` | Standalone blueprint (no VM/Kubernetes provisioning). Deploys a `ModelEndpoint` custom resource into an existing Supervisor namespace, serving one of a few preset LLMs via vLLM or llama.cpp behind PAIS Model Runtime's OpenAI-compatible API. See [Deploy Model Endpoint](#deploy-model-endpoint) below. |
+| `AI-Kubernetes-cluster-with-NVIDIA-Run-ai-Control-Plane.yaml` | **Phase 1** of the Run:ai setup. Creates a Kubernetes cluster (control-plane + general-purpose worker pool, no GPU) and installs a self-hosted NVIDIA Run:ai **control plane**. |
+| `AI-Kubernetes-cluster-with-NVIDIA-Run-ai.yaml` | **Phase 2** of the Run:ai setup. Creates its own GPU-enabled Kubernetes cluster, installs the GPU Operator, and registers that cluster as a Run:ai **compute cluster** against an existing control plane (from Phase 1). Optionally installs Knative Serving + LeaderWorkerSet so the Run:ai "Inference" workload type works. |
+| `NVIDIA-Nemotron-OCR.yaml` | Standalone single-VM blueprint (no Kubernetes). Deploys a GPU-enabled Deep Learning VM that runs NVIDIA's Nemotron-OCR NIM container directly via Docker. See [NVIDIA Nemotron-OCR VM](#nvidia-nemotron-ocr-vm) below. |
+| `Deploy-Model-Endpoint.yaml` | Standalone blueprint (no VM/Kubernetes provisioning). Deploys a `ModelEndpoint` custom resource into an existing Supervisor namespace, serving one of a few preset LLMs via vLLM or llama.cpp behind PAIS Model Runtime's OpenAI-compatible API. See [Deploy Model Endpoint](#deploy-model-endpoint) below. |
 
 The Run:ai control plane (Phase 1) and the Run:ai compute cluster (Phase 2) are two
 **separate Kubernetes clusters** — this matches Run:ai's normal multi-cluster architecture,
@@ -32,12 +32,12 @@ are safe to skip, and deployments will fail or silently misconfigure without the
 ### 1. Create the `vpaif_dlvm_properties` property group
 
 All three blueprints read from `${propgroup.vpaif_dlvm_properties.*}`:
-- `AI Kubernetes cluster with NVIDIA Run-ai Control Plane.yaml` and
-  `AI Kubernetes cluster with NVIDIA Run-ai.yaml` use `.NGC_API_KEY` (GPU Operator install,
+- `AI-Kubernetes-cluster-with-NVIDIA-Run-ai-Control-Plane.yaml` and
+  `AI-Kubernetes-cluster-with-NVIDIA-Run-ai.yaml` use `.NGC_API_KEY` (GPU Operator install,
   Run:ai Helm repo auth, `nvcr.io` image pull secret).
-- `NVIDIA Nemotron-OCR.yaml` uses `.harbor`, `.NGC_API_KEY`, `.hfToken`, `.paisApiToken`,
+- `NVIDIA-Nemotron-OCR.yaml` uses `.harbor`, `.NGC_API_KEY`, `.hfToken`, `.paisApiToken`,
   `.storageClass`, and `.vmiImageName`.
-- `Deploy Model Endpoint.yaml` uses `.harbor` (model/engine image registry) and
+- `Deploy-Model-Endpoint.yaml` uses `.harbor` (model/engine image registry) and
   `.storageClass`.
 
 This property group does not exist by default in a new environment/org — create it once
@@ -64,10 +64,10 @@ to a new namespace.
 
 The GPU VM class `oneOf` lists are specific to *this* environment's Supervisor namespace and
 will not necessarily exist elsewhere:
-- `workerVmClassName` in `AI Kubernetes cluster with NVIDIA Run-ai.yaml`
-- `vmClassName` in `NVIDIA Nemotron-OCR.yaml`
+- `workerVmClassName` in `AI-Kubernetes-cluster-with-NVIDIA-Run-ai.yaml`
+- `vmClassName` in `NVIDIA-Nemotron-OCR.yaml`
 - The GPU profile strings baked into `modelName`'s `oneOf` titles and the `gpuProfileOverride`
-  `oneOf` list in `Deploy Model Endpoint.yaml` (currently `gpu-a100-small-8c`,
+  `oneOf` list in `Deploy-Model-Endpoint.yaml` (currently `gpu-a100-small-8c`,
   `gpu-h100-small-11c`, `best-effort-large`), and the matching `vmClass` values in
   `variable.modelToClassMap`
 
@@ -82,9 +82,9 @@ namespace.
 Separately from `vpaif_dlvm_properties`, the GPU Operator install step in each
 GPU-provisioning blueprint reads an NVIDIA vGPU license token from its own
 namespace/workshop-specific property group:
-- `AI Kubernetes cluster with NVIDIA Run-ai.yaml` →
+- `AI-Kubernetes-cluster-with-NVIDIA-Run-ai.yaml` →
   `${propgroup.paif_dl_vgpu_ai_workshop2_g5pxh.vgpu_license}`
-- `NVIDIA Nemotron-OCR.yaml` →
+- `NVIDIA-Nemotron-OCR.yaml` →
   `${propgroup.paif_dl_vgpu_ai_workshop_9w4np.vgpu_license}`
 
 These property group names are tied to whichever namespace/workshop binding the blueprint was
@@ -97,7 +97,7 @@ trying to resolve a property group that doesn't exist in that namespace.
 
 ## Deployment order
 
-1. **Deploy Phase 1** (`... Control Plane.yaml`) into a namespace.
+1. **Deploy Phase 1** (`...-Control-Plane.yaml`) into a namespace.
 2. Wait for the `cciRunaiControlPlaneJob` to complete. Check its logs for the line
    `Status: Run:ai control plane domain is ...` — if you left `runaiControlPlaneDomain` blank,
    a domain is auto-derived from the assigned ingress IP via `nip.io` (no manual DNS needed
@@ -106,7 +106,7 @@ trying to resolve a property group that doesn't exist in that namespace.
 4. In the UI, go to **Clusters > New Cluster**, name it after the Kubernetes cluster you intend
    to register (see Phase 2's `cciRunaiInstallJob` logs), and complete the wizard. Copy down the
    generated `cluster.uid` and `controlPlane.clientSecret` — **the secret is shown once**.
-5. **Deploy Phase 2** (`AI Kubernetes cluster with NVIDIA Run-ai.yaml`) into the **same
+5. **Deploy Phase 2** (`AI-Kubernetes-cluster-with-NVIDIA-Run-ai.yaml`) into the **same
    namespace**, supplying:
    - `runaiControlPlaneUrl` — the Phase 1 domain from step 2 (with scheme, e.g. `https://runai.pse.lab`)
    - `runaiClusterUid` / `runaiClientSecret` — from step 4
@@ -236,7 +236,7 @@ way that affects the `cluster` resource.
 
 ## NVIDIA Nemotron-OCR VM
 
-`NVIDIA Nemotron-OCR.yaml` is unrelated to the Run:ai cluster blueprints above — it's a
+`NVIDIA-Nemotron-OCR.yaml` is unrelated to the Run:ai cluster blueprints above — it's a
 single-VM deployment (no Kubernetes) using the same `VirtualMachine`/`VirtualMachineService`
 VM Operator pattern as the other DL workload blueprints in this repo (`open-webui`,
 `librechat`).
@@ -284,7 +284,7 @@ has no dependency on the other two and can be deployed completely independently.
 
 ## Deploy Model Endpoint
 
-`Deploy Model Endpoint.yaml` is unrelated to the Run:ai/Nemotron-OCR blueprints above — it
+`Deploy-Model-Endpoint.yaml` is unrelated to the Run:ai/Nemotron-OCR blueprints above — it
 provisions no VM or Kubernetes cluster. It creates a single `pais.vmware.com/v1alpha1
 ModelEndpoint` custom resource (via `CCI.Supervisor.Resource`) in an **existing** Supervisor
 namespace, which PAIS Model Runtime turns into a running vLLM or llama.cpp inference server

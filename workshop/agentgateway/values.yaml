@@ -1,0 +1,102 @@
+image:
+  registry: cr.agentgateway.dev
+  repository: agentgateway
+  tag: "1.7.0"
+
+replicaCount: 1
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+
+mode: database
+
+database:
+  postgres:
+    url: postgres
+
+service:
+  type: LoadBalancer
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+
+extraVolumes:
+  - name: model-client-cert
+    secret:
+      secretName: pais-mtls-9a6e8db7-2f37-46a9-ac00-3ec4fe6d8e10
+
+extraVolumeMounts:
+  - name: model-client-cert
+    mountPath: /etc/agentgateway/certs
+    readOnly: true
+
+config:
+  config:
+    enableIpv6: false
+    readinessAddr: "0.0.0.0:15021"
+    adminAddr: "0.0.0.0:15000"
+    statsAddr: "0.0.0.0:15020"
+  gateways:
+    # default:
+    #   port: 8080
+    #   protocol: HTTP
+    ui-gateway:
+      port: 4001
+      protocol: HTTP
+  ui:
+    gateways:
+      - ui-gateway
+  frontendPolicies:
+    http:
+      maxBufferSize: 104857600   # 100 MiB
+    accessLog:
+      database:
+        llm: full
+  llm:
+    providers:
+      - name: pais
+        provider:
+          custom:
+            formats:
+            - type: completions
+        params:
+          baseUrl: https://pais91.pse.lab/api/v1/compatibility/openai/v1
+          apiKey: pais-api-key
+        defaults:
+          tls:
+            insecure: true
+            cert: /etc/agentgateway/certs/tls.crt
+            key: /etc/agentgateway/certs/tls.key
+      - name: pais-local-gemma4-26b
+        provider:
+          custom:
+            formats:
+            - type: completions
+        params:
+          baseUrl: https://10.24.241.146/v1
+        defaults:
+          tls:
+            insecure: true
+            cert: /etc/agentgateway/certs/tls.crt
+            key: /etc/agentgateway/certs/tls.key
+      - name: pais-local-gemma4-e4b
+        provider:
+          custom:
+            formats:
+            - type: completions
+        params:
+          baseUrl: https://10.24.63.73/v1
+        defaults:
+          tls:
+            insecure: true
+            cert: /etc/agentgateway/certs/tls.crt
+            key: /etc/agentgateway/certs/tls.key
+    models:
+    - name: google/gemma4-26b-it
+      provider:
+        reference: pais-local-gemma4-26b
+      params:
+        model: gemma-4-26b-it

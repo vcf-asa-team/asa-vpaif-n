@@ -6,8 +6,8 @@ Cloud Template that deploys [Open WebUI](https://github.com/open-webui/open-webu
 
 | File | Role |
 |---|---|
-| `Secure Open-WebUI AI Interface.yaml` | The Cloud Template (blueprint) requested from the Service Broker catalog. Provisions all infrastructure and the VM's cloud-init. |
-| `Secure Open-WebUI AI Interface.json` | Custom Form for the blueprint above — groups the request-time inputs into pages (Deep Learning VM / Open-Webui / Database / OIDC) and hides the OIDC detail fields unless "Enable OIDC with vIDM" is checked. |
+| `Secure-Open-WebUI-AI-Interface.yaml` | The Cloud Template (blueprint) requested from the Service Broker catalog. Provisions all infrastructure and the VM's cloud-init. |
+| `Secure-Open-WebUI-AI-Interface.json` | Custom Form for the blueprint above — groups the request-time inputs into pages (Deep Learning VM / Open-Webui / Database / OIDC) and hides the OIDC detail fields unless "Enable OIDC with vIDM" is checked. |
 | `docker-compose-webui-rev-proxy.yaml` | Runtime compose file `dl_app.sh` downloads and runs on the VM: the `open-webui` container plus an `nginx` reverse proxy terminating TLS. |
 | `nginx.conf` | Config consumed by the `reverse-proxy` container — TLS termination, websocket/streaming headers, proxies to `open-webui:8080`. |
 | `.env` | Template consumed by the compose file, with `<placeholder>` tokens that `dl_app.sh` fills in at boot (app name, DB connection, image tag, and — only if OIDC is enabled — the vIDM OAuth vars). |
@@ -49,7 +49,7 @@ Sections in the blueprint yaml must be updated to match your environment.  Ensur
 - The Open WebUI image mirrored into your harbor registry at `paif-n/open-webui:v0.11.1` (or update the tag in `dl_app.sh` to match what you've mirrored).
 - These property groups populated for the target project: `vpaif_dlvm_properties` (harbor host, storage class, NGC API key, DLVM image name), `paif_dl_vgpu_ai_workshop_9w4np` (vGPU license/URL).
 - A VCF Data Services Manager `workshop-infra-policy` infrastructure policy available for the Postgres cluster.
-- The blueprint and its custom form imported as a catalog item in Service Broker (`Secure Open-WebUI AI Interface.yaml` + `.json`).
+- The blueprint and its custom form imported as a catalog item in Service Broker (`Secure-Open-WebUI-AI-Interface.yaml` + `.json`).
 
 ### Requesting the catalog item
 
