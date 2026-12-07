@@ -7,7 +7,7 @@ metadata:
     disableUpdateDay2Action: true
     hideDisabledDay2Actions: true
 variables:
-  namespaceName: ai-workshop-m3fmp
+  namespaceName: ai-workshop-b8qdl
   httpProxyHost: null
   httpProxyPort: null
   httpProxy: ''
@@ -113,9 +113,9 @@ resources:
         kind: Cluster
         apiVersion: cluster.x-k8s.io/v1beta2
         metadata:
-          name: k8s-cluster-${env.shortDeploymentId}
+          name: k8s-cluster-runai-${env.shortDeploymentId}
           labels:
-            tkg-cluster-selector: k8s-cluster-${env.shortDeploymentId}
+            tkg-cluster-selector: k8s-cluster-runai-${env.shortDeploymentId}
         spec:
           clusterNetwork:
             services:
@@ -172,7 +172,7 @@ resources:
         apiVersion: run.tanzu.vmware.com/v1alpha3
         kind: ClusterBootstrap
         metadata:
-          name: k8s-cluster-${env.shortDeploymentId}
+          name: k8s-cluster-runai-${env.shortDeploymentId}
       wait:
         conditions:
           - indicatesFailure: false
@@ -428,7 +428,7 @@ resources:
               volumes:
                 - name: cluster-kubeconfig-volume
                   secret:
-                    secretName: k8s-cluster-${env.shortDeploymentId}-kubeconfig
+                    secretName: k8s-cluster-runai-${env.shortDeploymentId}-kubeconfig
                     items:
                       - key: value
                         path: k8s-cluster-kubeconfig-admin

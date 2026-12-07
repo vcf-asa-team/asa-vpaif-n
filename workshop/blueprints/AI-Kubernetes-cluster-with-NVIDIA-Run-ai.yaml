@@ -14,7 +14,7 @@ metadata:
     disableUpdateDay2Action: true
     hideDisabledDay2Actions: true
 variables:
-  namespaceName: ai-workshop-m3fmp
+  namespaceName: ai-workshop-b8qdl
   httpProxyHost:
   httpProxyPort:
   httpProxy: ""
@@ -83,12 +83,16 @@ inputs:
     title: GPU Worker VM class
     description: GPU Worker Virtual Machine Class Name
     oneOf:
-      - title: gpu-a100-small-8c - 1 vGPU(8 GB), 2 CPUs and 16 GB memory
+      - title: gpu-a100-small-8c - 1 vGPU(8 GB), 4 CPUs and 16 GB memory
         const: gpu-a100-small-8c
-      - title: gpu-rtx6-small-8c - 1 vGPU(8 GB), 4 CPUs and 16 GB memory
-        const: gpu-rtx6-small-8c
-      - title: gpu-rtx6-large-96c - 1 vGPU(96 GB), 32 CPUs and 128 GB memory
-        const: gpu-rtx6-large-96c
+      - title: gpu-h100-large-94c - 1 vGPU(94 GB), 6 CPUs and 64 GB memory
+        const: gpu-h100-large-94c
+      - title: gpu-h100-med-47c - 1 vGPU(47 GB), 6 CPUs and 24 GB memory
+        const: gpu-h100-med-47c
+      - title: gpu-h100-small-11c - 1 vGPU(11 GB), 4 CPUs and 16 GB memory
+        const: gpu-h100-small-11c
+      - title: gpu-h100-80-med-20c - 1 vGPU(20 GB), 4 CPUs and 16 GB memory
+        const: gpu-h100-80-med-20c
     default: gpu-a100-small-8c
   generalWorkerCount:
     type: integer
@@ -115,6 +119,7 @@ inputs:
     type: string
     title: Run:ai Control Plane URL
     description: Base URL of the NVIDIA Run:ai control plane this cluster will register with, e.g. https://runai.my-company.lab
+    default:  https://runai.pse.lab
   runaiClusterUid:
     type: string
     title: Run:ai Cluster UID
@@ -180,9 +185,9 @@ resources:
         kind: Cluster
         apiVersion: cluster.x-k8s.io/v1beta2
         metadata:
-          name: k8s-cluster-${env.shortDeploymentId}
+          name: k8s-cluster-runai-${env.shortDeploymentId}
           labels:
-            tkg-cluster-selector: k8s-cluster-${env.shortDeploymentId}
+            tkg-cluster-selector: k8s-cluster-runai-${env.shortDeploymentId}
         spec:
           clusterNetwork:
             services:
@@ -196,7 +201,7 @@ resources:
             classRef:
               name: builtin-generic-v3.6.0
               namespace: vmware-system-vks-public
-            version: v1.35.5---vmware.1-vkr.1
+            version: v1.36.4---vmware.2-vkr.3
             variables:
               - name: vmClass
                 value: ${input.controlPlaneVmClassName}
@@ -221,12 +226,16 @@ resources:
                   metadata:
                     annotations:
                       run.tanzu.vmware.com/resolve-os-image: os-name=ubuntu, os-version=24.04
-                  name: worker
+                  name: gpu-worker
                   replicas: ${input.workerCount}
                   variables:
                     overrides:
                       - name: vmClass
                         value: ${input.workerVmClassName}
+                      - name: nodePoolLabels
+                        value:
+                          - key: node-pool
+                            value: gpu-worker
                       - name: volumes
                         value:
                           - capacity: 100Gi
@@ -263,7 +272,7 @@ resources:
         apiVersion: run.tanzu.vmware.com/v1alpha3
         kind: ClusterBootstrap
         metadata:
-          name: k8s-cluster-${env.shortDeploymentId}
+          name: k8s-cluster-runai-${env.shortDeploymentId}
       wait:
         conditions:
           - indicatesFailure: false
@@ -360,7 +369,7 @@ resources:
                       # Function to create client config token file
                       create_client_config_token() {
                         echo "Status: Creating client config token file"
-                        echo -n ${propgroup.paif_dl_vgpu_ai_workshop2_g5pxh.vgpu_license} > client_configuration_token.tok
+                        echo -n ${propgroup.paif_dl_vgpu_ai_workshop_b8qdl.vgpu_license} > client_configuration_token.tok
                         if [ $? -ne 0 ]; then
                           echo "Failure: Failed to create client configuration token"
                           exit 1
@@ -576,7 +585,7 @@ resources:
               volumes:
                 - name: cluster-kubeconfig-volume
                   secret:
-                    secretName: k8s-cluster-${env.shortDeploymentId}-kubeconfig
+                    secretName: k8s-cluster-runai-${env.shortDeploymentId}-kubeconfig
                     items:
                       - key: value
                         path: k8s-cluster-kubeconfig-admin
@@ -728,10 +737,54 @@ resources:
                         fi
                         helm repo update
 
-                        echo "Status: Installing kube-prometheus-stack (Run:ai prerequisite)"
-                        helm upgrade -i kube-prometheus-stack prometheus-community/kube-prometheus-stack \
+                        # Install the Prometheus Operator CRDs on their own and wait for the API server to
+                        # serve them first; installing them inside the kube-prometheus-stack release races
+                        # API discovery ("resource mapping not found ... ensure CRDs are installed first").
+                        echo "Status: Installing Prometheus Operator CRDs"
+                        helm upgrade -i prometheus-operator-crds prometheus-community/prometheus-operator-crds \
                           -n monitoring --create-namespace
                         if [ $? -ne 0 ]; then
+                          echo "Failure: Failed to install Prometheus Operator CRDs"
+                          exit 1
+                        fi
+                        # Poll instead of "kubectl wait": it errors out if .status.conditions isn't populated yet
+                        for crd in alertmanagers prometheuses servicemonitors podmonitors prometheusrules; do
+                          ESTABLISHED=""
+                          for i in $(seq 1 60); do
+                            ESTABLISHED=$(kubectl get crd $crd.monitoring.coreos.com -o jsonpath='{.status.conditions[?(@.type=="Established")].status}' 2>/dev/null)
+                            if [ "$ESTABLISHED" = "True" ]; then
+                              break
+                            fi
+                            sleep 5
+                          done
+                          if [ "$ESTABLISHED" != "True" ]; then
+                            echo "Failure: CRD $crd.monitoring.coreos.com never became established"
+                            exit 1
+                          fi
+                        done
+
+                        # helm/kubectl cache API discovery on disk; the copy taken before the CRDs existed
+                        # doesn't know the monitoring.coreos.com kinds, so drop it before installing the stack.
+                        # (Only the discovery caches - ~/.cache/helm holds the chart repo indexes and must stay.)
+                        rm -rf "$HOME/.kube/cache" "$HOME/.kube/http-cache" /root/.kube/cache /root/.kube/http-cache 2>/dev/null
+
+                        # Clear out a half-installed release left by a previous failed attempt
+                        helm uninstall kube-prometheus-stack -n monitoring >/dev/null 2>&1
+
+                        echo "Status: Installing kube-prometheus-stack (Run:ai prerequisite)"
+                        STACK_OK=false
+                        for attempt in 1 2 3 4 5; do
+                          rm -rf "$HOME/.kube/cache" "$HOME/.kube/http-cache" /root/.kube/cache /root/.kube/http-cache 2>/dev/null
+                          if helm upgrade -i kube-prometheus-stack prometheus-community/kube-prometheus-stack \
+                            -n monitoring --create-namespace --skip-crds; then
+                            STACK_OK=true
+                            break
+                          fi
+                          echo "Status: kube-prometheus-stack install attempt $attempt failed, retrying"
+                          helm uninstall kube-prometheus-stack -n monitoring >/dev/null 2>&1
+                          sleep 15
+                        done
+                        if [ "$STACK_OK" != "true" ]; then
                           echo "Failure: Failed to install kube-prometheus-stack"
                           exit 1
                         fi
@@ -823,17 +876,30 @@ resources:
                         RUNAI_CONTROL_PLANE_HOST=$(echo "$RUNAI_CONTROL_PLANE_URL" | sed -E 's#^[a-zA-Z]+://##')
 
                         echo "Status: Installing NVIDIA Run:ai cluster components"
-                        helm upgrade -i runai-cluster runai/runai-cluster \
-                          -n runai --create-namespace \
-                          --set controlPlane.url="$RUNAI_CONTROL_PLANE_HOST" \
-                          --set controlPlane.clientSecret="$(cat /etc/runai-secret/clientSecret)" \
-                          --set cluster.uid="${input.runaiClusterUid}" \
-                          --set cluster.url="${input.runaiClusterUrl}" \
-                          --set clusterConfig.global.ingress.ingressClass="$RUNAI_CLUSTER_INGRESS_CLASS" \
-                          --set global.fipsMode=off \
-                          --set global.customCA.enabled=true \
-                          $HELM_VERSION_ARG
-                        if [ $? -ne 0 ]; then
+                        # The chart installs its own CRDs and a Cluster resource in one release, which races API
+                        # discovery ("no matches for kind Cluster in version run.ai/v1"). The CRDs land on the first
+                        # attempt, so retry with a clean discovery cache (not ~/.cache/helm - that holds repo indexes).
+                        RUNAI_OK=false
+                        for attempt in 1 2 3 4; do
+                          rm -rf "$HOME/.kube/cache" "$HOME/.kube/http-cache" /root/.kube/cache /root/.kube/http-cache 2>/dev/null
+                          if helm upgrade -i runai-cluster runai/runai-cluster \
+                            -n runai --create-namespace \
+                            --set controlPlane.url="$RUNAI_CONTROL_PLANE_HOST" \
+                            --set controlPlane.clientSecret="$(cat /etc/runai-secret/clientSecret)" \
+                            --set cluster.uid="${input.runaiClusterUid}" \
+                            --set cluster.url="${input.runaiClusterUrl}" \
+                            --set clusterConfig.global.ingress.ingressClass="$RUNAI_CLUSTER_INGRESS_CLASS" \
+                            --set global.fipsMode=off \
+                            --set global.customCA.enabled=true \
+                            $HELM_VERSION_ARG; then
+                            RUNAI_OK=true
+                            break
+                          fi
+                          echo "Status: Run:ai cluster install attempt $attempt failed, retrying"
+                          helm uninstall runai-cluster -n runai >/dev/null 2>&1
+                          sleep 20
+                        done
+                        if [ "$RUNAI_OK" != "true" ]; then
                           echo "Failure: Failed to install NVIDIA Run:ai cluster"
                           exit 1
                         fi
@@ -1033,7 +1099,7 @@ resources:
               volumes:
                 - name: cluster-kubeconfig-volume
                   secret:
-                    secretName: k8s-cluster-${env.shortDeploymentId}-kubeconfig
+                    secretName: k8s-cluster-runai-${env.shortDeploymentId}-kubeconfig
                     items:
                       - key: value
                         path: k8s-cluster-kubeconfig-admin
