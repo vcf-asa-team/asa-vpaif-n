@@ -1,0 +1,243 @@
+# Run:ai model routing: backends, the /v1 route, /v1/models and the per-model limits.
+# Part of the kustomization in this directory (see gateway.yaml for the Gateway these
+# routes attach to; security.yaml for the API keys that protect /v1 and /mcp).
+#
+# NETWORK: the backends use the in-cluster Knative/Kourier host, and the routes set
+# each model's Host header. Supervisor ClusterIPs (10.24.x.x) are NOT routable from
+# the VKS cluster ("No route to host"), so do not point backends at them.
+#
+# Per-model policies target rules of runai-models by `sectionName`, so renaming a rule
+# here means updating its policy in this same file. The model-header policy that sets
+# x-model lives in gateway.yaml.
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayBackend
+metadata:
+  name: llama-3-1b
+  namespace: vmware-vks-agentgateway-system
+spec:
+  ai:
+    provider:
+      openai:
+        model: meta-llama/Llama-3.2-1B-Instruct # upstream model name
+      host: kourier-internal.knative-serving.svc.cluster.local
+      port: 80
+      pathPrefix: /v1
+  # Upstream TLS (not needed for plain-HTTP Kourier): `policies.tls` would hold sni,
+  # insecureSkipVerify, mtlsCertificateRef. Untested here - check
+  # `kubectl explain agentgatewaybackend.spec.policies`.
+---
+# Second model (same Kourier host; the route sets the per-model Host header).
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayBackend
+metadata:
+  name: llama-3-3b
+  namespace: vmware-vks-agentgateway-system
+spec:
+  ai:
+    provider:
+      openai:
+        model: meta-llama/Llama-3.2-3B-Instruct
+      host: kourier-internal.knative-serving.svc.cluster.local
+      port: 80
+      pathPrefix: /v1
+---
+# Step 3: one /v1 base URL for every model. Clients call
+# http://<gateway-ip>:8080/v1/chat/completions and pick the model with the request
+# body's `model` field.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: runai-models
+  namespace: vmware-vks-agentgateway-system
+spec:
+  parentRefs:
+    - name: agentgateway-proxy
+  rules:
+    # Single /v1 base URL: the PreRouting policy below copies the request body's
+    # `model` into the x-model header, and each rule matches on that header.
+    # Add one rule per model (copy this block, change the header value, hostname
+    # and backend). The header value must equal the model name clients send.
+    # Rules are named so per-model policies can target one rule with `sectionName`.
+    - name: llama-3-1b
+      matches:
+        - path:
+            type: PathPrefix
+            value: /v1
+          headers:
+            - name: x-model
+              type: Exact
+              value: meta-llama/Llama-3.2-1B-Instruct
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            hostname: llama-3-1b.runai-asa-project.svc.cluster.local
+      backendRefs:
+        - group: agentgateway.dev
+          kind: AgentgatewayBackend
+          name: llama-3-1b
+    - name: llama-3-3b
+      matches:
+        - path:
+            type: PathPrefix
+            value: /v1
+          headers:
+            - name: x-model
+              type: Exact
+              value: meta-llama/Llama-3.2-3B-Instruct
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            hostname: llama-3-3b.runai-asa-project.svc.cluster.local
+      backendRefs:
+        - group: agentgateway.dev
+          kind: AgentgatewayBackend
+          name: llama-3-3b
+    # Fallback: any /v1 request without a matching x-model (multipart uploads, GETs,
+    # unknown model names) goes to llama-3-1b. Rules with a header match are more
+    # specific, so they win over this one.
+    - name: fallback
+      matches:
+        - path:
+            type: PathPrefix
+            value: /v1
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            hostname: llama-3-1b.runai-asa-project.svc.cluster.local
+      backendRefs:
+        - group: agentgateway.dev
+          kind: AgentgatewayBackend
+          name: llama-3-1b
+---
+# Static /v1/models: a route with no backend plus a directResponse policy. The
+# exact match wins over the /v1 prefix rules above. Add each model's id to `data`.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: models-list
+  namespace: vmware-vks-agentgateway-system
+spec:
+  parentRefs:
+    - name: agentgateway-proxy
+  rules:
+    - matches:
+        - path:
+            type: Exact
+            value: /v1/models
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: models-list-response
+  namespace: vmware-vks-agentgateway-system
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: models-list
+  traffic:
+    # directResponse.headers did not show up in the live response, so also set the
+    # content-type through headerModifiers. Open WebUI rejects a JSON body that
+    # arrives without a JSON content-type.
+    headerModifiers:
+      response:
+        set:
+          - name: content-type
+            value: application/json
+    directResponse:
+      status: 200
+      headers:
+        - name: content-type
+          value: application/json
+      body: '{"object":"list","data":[{"id":"meta-llama/Llama-3.2-1B-Instruct","object":"model","created":1700000000,"owned_by":"runai"},{"id":"meta-llama/Llama-3.2-3B-Instruct","object":"model","created":1700000000,"owned_by":"runai"}]}'
+---
+# Marks chat/completions as LLM calls so the proxy parses them (model and token
+# usage get logged and counted); everything else passes through untransformed.
+# The keys match the END of the request path: "/v1" would NOT match
+# /v1/chat/completions, the request would fall to "*" and token limits would never count.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: runai-routes
+  namespace: vmware-vks-agentgateway-system
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: runai-models
+  backend:
+    ai:
+      routes:
+        "/v1/chat/completions": Completions
+        "/v1/completions": Completions
+        "*": Passthrough
+    # Optional guard against unbounded generations (token budgets are charged after
+    # the response, so one huge request can overshoot). `defaults` should apply only
+    # when the client omits the field; `overrides` would force it for every request.
+    # UNTESTED on 1.3.1 - uncomment and verify with a request that omits max_tokens.
+    # (Place this under `ai:` next to `routes:`.)
+    #   defaults:
+    #     - field: max_tokens
+    #       value: 1024
+---
+# Rate and token limits per model. Policies that set `rateLimit` at the same or a
+# more specific level replace each other (no deep merge), so keep every entry for a
+# target in one list.
+#   - requests: protects the gateway/models from floods (60/min, burst 10).
+#   - tokens:   LLM-token budget, 20000/min across all callers of the model. Tokens
+#               are charged AFTER the response, so the request that crosses the line
+#               still succeeds and later ones get 429 until the window resets.
+# Local limits are per proxy replica and shared by all callers (no per-user limit);
+# with N replicas the effective limit is N times these values. /v1/models is on a
+# separate route, so it is not limited. Needs the runai-routes policy to parse
+# /v1/chat/completions as an LLM call, or tokens are never counted.
+# PER-MODEL: each policy targets ONE named rule of runai-models through
+# `sectionName`. Tested on 1.3.1: both policies Attached, and each model hit 429 at
+# its own request limit (the token entries were not exercised: max_tokens was 1).
+# If the old route-wide policies still exist, delete them:
+#   kubectl delete agentgatewaypolicy runai-limits runai-rate-limit runai-token-limit -n vmware-vks-agentgateway-system
+# The fallback rule also goes to llama-3-1b, so it shares the 1b policy.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: runai-limits-llama-3-1b
+  namespace: vmware-vks-agentgateway-system
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: runai-models
+      sectionName: llama-3-1b
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: runai-models
+      sectionName: fallback
+  traffic:
+    rateLimit:
+      local:
+        - requests: 60
+          unit: Minutes
+          burst: 10
+        - tokens: 20000
+          unit: Minutes
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: runai-limits-llama-3-3b
+  namespace: vmware-vks-agentgateway-system
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: runai-models
+      sectionName: llama-3-3b
+  traffic:
+    rateLimit:
+      local:
+        - requests: 30
+          unit: Minutes
+          burst: 5
+        - tokens: 10000
+          unit: Minutes

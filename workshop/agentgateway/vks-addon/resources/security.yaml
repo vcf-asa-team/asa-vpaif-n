@@ -1,0 +1,40 @@
+# API key authentication for the routes that serve models (/v1/*) and MCP (/mcp).
+# Part of the kustomization in this directory.
+#
+# Clients send `Authorization: Bearer <key>` (the default location, so Open WebUI's
+# API key field works as-is). Strict = a request without a valid key gets 401.
+#
+# Keys live in a Secret, NOT in this file. Create it BEFORE applying (each entry is one
+# key; the entry name is just a label, the value is the key itself):
+#   ../create-api-keys.ps1      (PowerShell)   or   ../create-api-keys.sh
+# which generate random keys and create/update the Secret. By hand:
+#   kubectl create secret generic runai-api-keys -n vmware-vks-agentgateway-system `
+#     --from-literal=open-webui=<key1> --from-literal=team-a=<key2>
+# Newer docs also allow a JSON value ({"key": "...", "metadata": {...}}) or a sha256
+# `keyHash`; the plain string form is the one shown in all versions of the docs.
+#
+# Covered: runai-models (/v1/chat/completions and the rest of /v1) and mcp (/mcp).
+# NOT covered: /v1/models (models-list route; it only lists model names). To protect it
+# too, add a targetRef for the models-list route.
+# One policy on both routes means one shared key list. apiKeyAuthentication is a
+# different field from rateLimit, so it merges with the runai-limits-* policies instead
+# of replacing them, and it is separate from the MCP tool filter (mcp-tool-access).
+# MCP clients must send the same Authorization header. UNTESTED on 1.3.1.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: runai-api-keys
+  namespace: vmware-vks-agentgateway-system
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: runai-models
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: mcp
+  traffic:
+    apiKeyAuthentication:
+      mode: Strict
+      secretRef:
+        name: runai-api-keys

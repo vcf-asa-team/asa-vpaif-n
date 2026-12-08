@@ -1,0 +1,161 @@
+# Gateway for the VKS agentgateway add-on, following the guide's "Deploying an
+# Application Gateway" workflow. Apply INSIDE the VKS cluster after the add-on
+# controller is running (see ../gateway-install.yaml):
+#   kubectl apply -k .          # from this directory (applies all three files)
+#
+#   Step 1  AgentgatewayParameters  proxy deployment/security overlay
+#   Step 2  Gateway                 gatewayClassName: agentgateway + parametersRef
+#   Step 3  routes                  models.yaml (/v1) and mcp.yaml (/mcp)
+#   Step 4  Verify                  controller creates a proxy Deployment and a
+#                                   LoadBalancer Service named after the Gateway
+#
+# The add-on does NOT include the agentgateway UI or CLI, so there is no admin
+# UI to enable or expose here (the standalone chart's `ui` section has no
+# equivalent). Use the metrics endpoints instead: controller :9092/metrics, proxy
+# :15020/metrics.
+#
+# This file holds the Namespace, proxy parameters, the Gateway and the policies that
+# target the Gateway itself (model-header, frontend-limits).
+# Other files: models.yaml (/v1), mcp.yaml (/mcp), security.yaml (API keys for both).
+#
+# STATUS on agentgateway 1.3.1 (details in ../README.md): routing by model, the
+# fallback, /v1/models, per-model request limits (sectionName), the MCP backend
+# and its tool filter (tools/list) were tested. Token limits were tested only on a
+# route-wide policy, not per model. Still untested: runai-api-keys (security.yaml), the
+# placeholder model price catalog (modelCatalog), the
+# max_tokens default, and upstream TLS / client mTLS (not wired up - the add-on pins
+# controller volumes empty). Validate changes with `kubectl apply --dry-run=server`
+# and `kubectl explain agentgatewaypolicy.spec` / `agentgatewaybackend.spec`.
+#
+# Triage (from the guide):
+#   Gateway not programmed  -> Gateway/GatewayClass conditions, AgentgatewayParameters (InvalidParameters)
+#   Proxy admission denied  -> ReplicaSet conditions; restricted namespaces need seccompProfile RuntimeDefault
+#   Proxy crash loop        -> previous container logs; AgentGatewayNackError = proxy rejected its config
+#   Backend unreachable     -> HTTPRoute ResolvedRefs/Accepted, AgentgatewayBackend + policy conditions, proxy logs
+---
+# Step 1: proxy deployment overlay. The namespace enforces the Restricted Pod
+# Security Standard, so the proxy pod must set seccompProfile RuntimeDefault
+# (without it the ReplicaSet fails with "violates PodSecurity restricted").
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vmware-vks-agentgateway-system
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+---
+# Model price catalog (DRAFT, UNTESTED on 1.3.1) for per-request cost tracking. The
+# agentgateway docs say a built-in catalog of public models is on by default, so these
+# self-hosted Llamas would otherwise be unpriced. Costs are meant to show up in the proxy
+# logs, traces and metrics; they do not limit anything.
+# The rates are PLACEHOLDERS. Format follows the docs example (providers -> provider ->
+# models -> model name -> rates); the unit is assumed to be USD per million tokens,
+# confirm it in the docs. The provider key `openai` matches the backends in models.yaml
+# (`ai.provider.openai`), and each model name matches that backend's `model`. Whether a
+# name containing a slash matches is not confirmed. Must be in the Gateway's namespace.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: runai-model-costs
+  namespace: vmware-vks-agentgateway-system
+data:
+  catalog.json: |
+    {
+      "providers": {
+        "openai": {
+          "models": {
+            "meta-llama/Llama-3.2-1B-Instruct": {
+              "rates": { "input": "0.01", "output": "0.02" }
+            },
+            "meta-llama/Llama-3.2-3B-Instruct": {
+              "rates": { "input": "0.02", "output": "0.04" }
+            }
+          }
+        }
+      }
+    }
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayParameters
+metadata:
+  name: agentgateway-proxy-params
+  namespace: vmware-vks-agentgateway-system
+spec:
+  deployment: # overlay applied to the proxy Deployment; see `kubectl explain agentgatewayparameters.spec.deployment`
+    spec:
+      template:
+        spec:
+          securityContext:
+            seccompProfile:
+              type: RuntimeDefault
+  # Custom price catalog, read from the ConfigMap above (DRAFT, UNTESTED). Only honoured
+  # on a Gateway-level AgentgatewayParameters, which this is. If the Gateway stops being
+  # programmed after applying, remove this block: a bad parameters object can break the
+  # proxy (check `kubectl get gateway agentgateway-proxy -o yaml` conditions).
+  modelCatalog:
+    sources:
+      - configMap:
+          name: runai-model-costs
+          key: catalog.json
+---
+# Step 2: the Gateway. The controller names the proxy Deployment and
+# LoadBalancer Service after it.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: agentgateway-proxy
+  namespace: vmware-vks-agentgateway-system
+spec:
+  gatewayClassName: agentgateway # `kubectl get gatewayclass`
+  infrastructure:
+    parametersRef:
+      group: agentgateway.dev
+      kind: AgentgatewayParameters
+      name: agentgateway-proxy-params
+  listeners:
+    - name: http
+      port: 8080 # the guide's example listener port
+      protocol: HTTP
+      allowedRoutes:
+        namespaces:
+          from: All
+---
+# Routing by model: PreRouting runs before route matching, so it must target the
+# Gateway. Reads the JSON body (buffered up to frontend maxBufferSize, default 2mb)
+# and sets x-model. Requests without a JSON body (GET, uploads) get an empty value.
+# The CEL expression json(request.body).model works on 1.3.1 (tested). See
+# https://agentgateway.dev/docs/kubernetes/latest/documentation/llm/content-routing/
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: model-header
+  namespace: vmware-vks-agentgateway-system
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: agentgateway-proxy
+  traffic:
+    phase: PreRouting
+    transformation:
+      request:
+        set:
+          - name: x-model
+            value: 'json(request.body).model'
+---
+# Body size limit for large uploads (mp3) and for the body read by model-header.
+# Default is 2mb. The field is in `kubectl explain`; it is listed as an object, so if
+# apply rejects the integer, use a quantity string such as "100Mi".
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: frontend-limits
+  namespace: vmware-vks-agentgateway-system
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: agentgateway-proxy
+  frontend:
+    http:
+      maxBufferSize: 104857600 # 100 MiB

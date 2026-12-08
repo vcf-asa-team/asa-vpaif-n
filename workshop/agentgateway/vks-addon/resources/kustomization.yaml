@@ -1,0 +1,14 @@
+# Apply everything:   kubectl apply -k .            (from this directory)
+# Validate first:     kubectl apply -k . --dry-run=server
+# Preview the output: kubectl kustomize .
+# Remove everything:  kubectl delete -k .
+# One topic only:     kubectl apply -f mcp.yaml   /   kubectl delete -f mcp.yaml
+# security.yaml needs the runai-api-keys Secret first (../create-api-keys.ps1 or .sh);
+# to drop a topic from `-k`, comment its line out below.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - gateway.yaml
+  - models.yaml
+  - mcp.yaml
+  - security.yaml

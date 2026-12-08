@@ -1,0 +1,93 @@
+# MCP servers behind the gateway at /mcp. Part of the kustomization in this directory
+# (see gateway.yaml for the Gateway this route attaches to). The /v1 model routes in
+# models.yaml do not overlap /mcp.
+---
+# MCP server behind the gateway (tested on 1.3.1: initialize through /mcp returned 200). Clients connect to
+# http://<gateway-ip>:8080/mcp. The schema (kubectl explain agentgatewaybackend) has
+# spec.mcp.targets[]; each target is either `static` (host/port/path/protocol) or a
+# `selector` that discovers Kubernetes Services by label.
+# Target: http://172.30.134.78:8007/mcp, streamable HTTP, no authentication. The
+# address must be reachable from the guest cluster nodes (same rule as the model
+# backends: Supervisor ClusterIPs are not).
+#   protocol: StreamableHTTP (newer servers) or SSE (older servers).
+# Several servers can share one backend: add more targets (each needs a unique name).
+# The OpenAI-style routes above are on /v1, so /mcp does not overlap them.
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayBackend
+metadata:
+  name: mcp-servers
+  namespace: vmware-vks-agentgateway-system
+spec:
+  mcp:
+    sessionRouting: Stateful    # keep one client session on one upstream
+    failureMode: FailOpen     # if a target is down, fail instead of hiding its tools
+    targets:
+      - name: web-search-mcp
+        static:
+          host: 172.30.134.78
+          port: 8007
+          path: /mcp                                    # the server's MCP endpoint path
+          protocol: StreamableHTTP
+      - name: draw-io-mcp
+        static:
+          host: 172.30.134.78
+          port: 3001
+          path: /mcp                                    # the server's MCP endpoint path
+          protocol: StreamableHTTP
+      # Alternative: discover MCP servers by label instead of listing hosts.
+      # - name: discovered
+      #   selector:
+      #     namespaces:
+      #       matchLabels:
+      #         mcp: enabled
+      #     services:
+      #       matchLabels:
+      #         app: my-mcp-server
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: mcp
+  namespace: vmware-vks-agentgateway-system
+spec:
+  parentRefs:
+    - name: agentgateway-proxy
+  rules:
+    - name: mcp
+      matches:
+        - path:
+            type: PathPrefix
+            value: /mcp
+      backendRefs:
+        - group: agentgateway.dev
+          kind: AgentgatewayBackend
+          name: mcp-servers
+# API keys: the runai-api-keys policy in security.yaml also targets this route, so /mcp
+# needs `Authorization: Bearer <key>`. The model rate limits do not apply here. For
+# per-identity rules use backend.mcp.authentication / authorization (see README).
+---
+# Tool access for the MCP backend (tested on 1.3.1: tools/list shows only the allowed tools): Allow means only the listed tools
+# are exposed. Everything else on mcp-servers is removed from tools/list and calls to it
+# return tool_not_found. matchExpressions are OR'd; add a line per tool. If you add
+# another MCP target to the backend, its tools are hidden too unless listed here (or
+# use `mcp.tool.target != "<target-name>" || ...`; mcp.tool.target is untested).
+# Names must match the server exactly (check with tools/list).
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: mcp-tool-access
+  namespace: vmware-vks-agentgateway-system
+spec:
+  targetRefs:
+    - group: agentgateway.dev
+      kind: AgentgatewayBackend
+      name: mcp-servers
+  backend:
+    mcp:
+      authorization:
+        action: Allow
+        policy:
+          matchExpressions:
+            - 'mcp.tool.name == "web_search"'
+            - 'mcp.tool.name == "fetch_page_content"'
+            - 'mcp.tool.name == "create_diagram"'
