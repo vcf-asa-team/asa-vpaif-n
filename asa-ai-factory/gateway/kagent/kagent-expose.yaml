@@ -1,0 +1,61 @@
+# Exposes kagent agents outside the cluster through the existing agentgateway Gateway.
+# Apply INSIDE the VKS cluster after kagent is installed:
+#   kubectl apply -f kagent-expose.yaml
+#
+# Clients call (A2A):
+#   http://<gateway-ip>:8080/api/a2a/kagent/<agent-name>/
+# The agent card should be under that path at /.well-known/agent-card.json
+# (controller Service: kagent-controller, port 8083).
+#
+# The Gateway listener allows routes from all namespaces, so the route lives in `kagent`
+# next to its Service (no ReferenceGrant needed).
+#
+# kagent has NO authentication of its own. Anyone who can reach this route can run agents
+# (and their Kubernetes tools). Do not leave it open: enable the API-key policy below.
+# Tested: the agent card is served through the gateway with a valid key (invalid key = rejected). message/send not yet tested.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: kagent-a2a
+  namespace: kagent
+spec:
+  parentRefs:
+    - name: agentgateway-proxy
+      namespace: vmware-vks-agentgateway-system
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /api/a2a
+      backendRefs:
+        - name: kagent-controller
+          port: 8083
+---
+# API keys for the route. A policy and its Secret must be in the namespace of the route,
+# so copy the gateway's key Secret into `kagent` first (same keys as /v1 and /mcp):
+#   kubectl get secret runai-api-keys -n vmware-vks-agentgateway-system -o json |
+#     jq 'del(.metadata.namespace,.metadata.uid,.metadata.resourceVersion,.metadata.creationTimestamp)' |
+#     kubectl apply -n kagent -f -
+# PowerShell (no jq):
+#   $s = kubectl get secret runai-api-keys -n vmware-vks-agentgateway-system -o json | ConvertFrom-Json
+#   $s.metadata = @{ name = "runai-api-keys"; namespace = "kagent" }
+#   $s | ConvertTo-Json -Depth 10 | kubectl apply -f -
+# or create a separate key just for agents:
+#   kubectl create secret generic kagent-api-keys -n kagent --from-literal=client1=<key>
+# (then change secretRef.name below). Clients send: Authorization: Bearer <key>
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: kagent-api-keys
+  namespace: kagent
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: kagent-a2a
+  traffic:
+    apiKeyAuthentication:
+      mode: Strict
+      secretRef:
+        name: runai-api-keys

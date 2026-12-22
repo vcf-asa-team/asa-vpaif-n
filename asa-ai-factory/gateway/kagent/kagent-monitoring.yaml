@@ -1,0 +1,76 @@
+# Prometheus scraping for kagent. Apply INSIDE the VKS cluster after enabling
+# controller.metrics in kagent-values.yaml (helm upgrade, see ../README.md "kagent"):
+#   kubectl apply -f kagent-monitoring.yaml
+#
+# Needs the Prometheus Operator CRDs (kube-prometheus-stack in `monitoring`, same as
+# resources/monitoring.yaml). Names below come from `kubectl get svc,clusterrole,sa` on this
+# cluster: Service kagent-controller-metrics (8443, HTTPS), Service kagent-tools-metrics
+# (8085, plain HTTP), ClusterRole kagent-metrics-reader, Prometheus ServiceAccount
+# kube-prometheus-stack-prometheus in `monitoring`.
+#
+# The controller endpoint is HTTPS and requires a ServiceAccount token: the binding below
+# lets Prometheus's ServiceAccount read it, and the ServiceMonitor sends the token and skips
+# certificate verification (the certificate is self-signed).
+# Tested: both targets are UP (up{namespace="kagent"} returns 1 for the controller and the tools). Verify: Prometheus UI > Status > Targets (pools serviceMonitor/kagent/...).
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kagent-metrics-reader-prometheus
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kagent-metrics-reader
+subjects:
+  - kind: ServiceAccount
+    name: kube-prometheus-stack-prometheus
+    namespace: monitoring
+---
+# Controller (HTTPS :8443). The Service's port is named `https` (checked on the cluster); an
+# unauthenticated curl to it returns "unauthorized", so the port is open and a token is needed.
+# bearerTokenFile is deprecated in newer operators but still accepted; if apply rejects it,
+# switch to `authorization` with a Secret.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: kagent-controller
+  namespace: kagent
+  labels:
+    release: kube-prometheus-stack
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kagent
+      app.kubernetes.io/component: controller
+  namespaceSelector:
+    matchNames:
+      - kagent
+  endpoints:
+    - port: https
+      path: /metrics
+      scheme: https
+      interval: 30s
+      bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+      tlsConfig:
+        insecureSkipVerify: true
+---
+# Tool server (plain HTTP :8085): metrics for the Kubernetes tool calls.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: kagent-tools
+  namespace: kagent
+  labels:
+    release: kube-prometheus-stack
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kagent-tools
+      app.kubernetes.io/component: metrics
+  namespaceSelector:
+    matchNames:
+      - kagent
+  endpoints:
+    - targetPort: 8085
+      path: /metrics
+      interval: 30s

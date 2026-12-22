@@ -25,11 +25,16 @@ flowchart LR
     runai["Run:ai models as Knative services<br/>namespace runai-asa-project, behind Kourier"]
   end
   mcpsrv["MCP servers<br/>web-search :8007, draw-io :3001"]
+  subgraph kag["kagent namespace (chart 0.10.7)"]
+    agent["kagent agents + controller :8083<br/>ModelConfigs, kagent-tool-server (Kubernetes tools)"]
+  end
   inst -->|"installs"| ctrl
   res -->|"watched by"| ctrl
   ctrl -->|"configures"| proxy
   proxy -->|"/v1"| runai
   proxy -->|"/mcp"| mcpsrv
+  proxy -->|"/api/a2a (kagent-expose.yaml)"| agent
+  agent -->|"LLM calls via /v1"| proxy
 ```
 
 What happens to a request (one base URL, `http://<gateway-ip>:8080`):
@@ -58,16 +63,32 @@ flowchart TB
   mb --> ws["web-search MCP<br/>172.30.134.78:8007"]
   mb --> dio["draw-io MCP<br/>172.30.134.78:3001"]
 
-  keys["runai-api-keys policy (drafted):<br/>Bearer key required"] -.-> r1
+  keys["runai-api-keys policy:<br/>Bearer key required"] -.-> r1
   keys -.-> r3
   keys -.-> fb
   keys -.-> mcp
 ```
 
+How kagent fits in. Agents use the gateway for their LLM calls, and the gateway also
+exposes the agents to clients outside the cluster:
+
+```mermaid
+flowchart LR
+  owui["Open WebUI<br/>Pipe function openwebui-kagent-pipe.py"] -->|"A2A message/send<br/>Authorization: Bearer key"| gw1["agentgateway :8080<br/>route kagent-a2a, runai-api-keys policy"]
+  ext["Other A2A clients"] --> gw1
+  gw1 -->|"/api/a2a/kagent/agent-name/"| ctl["kagent-controller :8083"]
+  ctl --> ag["Agent pod<br/>e.g. gemma4-k8s-agent"]
+  ag -->|"tool calls"| ts["kagent-tool-server<br/>Kubernetes tools (get, describe, logs, events)"]
+  ts --> k8s["Kubernetes API<br/>in-cluster ServiceAccount"]
+  ag -->|"ModelConfig baseUrl /v1"| gw2["agentgateway :8080<br/>model route, limits, metrics"]
+  gw2 --> llm["Run:ai model<br/>Knative service"]
+  ag -.->|"optional RemoteMCPServer /mcp"| gw2
+```
+
 The policies attach as follows: `model-header` and `frontend-limits` to the Gateway; the
 per-model limits to one rule each (`sectionName`); `runai-routes` (marks chat/completions
 as LLM calls so tokens are counted) to the `/v1` route; `runai-api-keys` to the `/v1`
-and `/mcp` routes; `mcp-tool-access` to the MCP backend. `/v1/models` is open.
+and `/mcp` routes (and, with `kagent-expose.yaml`, a copy of it to the kagent A2A route); `mcp-tool-access` to the MCP backend. `/v1/models` is open.
 
 ## What it does today
 
@@ -81,7 +102,7 @@ and `/mcp` routes; `mcp-tool-access` to the MCP backend. `/v1/models` is open.
 | Different limits per model | One policy per model, each targeting a named `HTTPRoute` rule with `sectionName` | Tested |
 | MCP server behind `/mcp` | `AgentgatewayBackend` `spec.mcp` + `HTTPRoute` | Tested (initialize, tools/list with the tool filter); tools/call not tried |
 | Per-request cost tracking with a custom price catalog | `AgentgatewayParameters.spec.modelCatalog` + ConfigMap, placeholder rates | Drafted, untested |
-| API key authentication on `/v1` and `/mcp` | `traffic.apiKeyAuthentication` (Secret-backed), `resources/security.yaml` | Drafted, untested |
+| API key authentication on `/v1` and `/mcp` | `traffic.apiKeyAuthentication` (Secret-backed), `resources/security.yaml` | Tested |
 | Cap `max_tokens` when the client omits it | `backend.ai.defaults` | Commented out, untested |
 
 Tested means observed working on this cluster. Anything else in this file is from the
@@ -92,12 +113,26 @@ CRD schema (`kubectl explain`) or the docs and has **not** been tried here.
 | File | Applied on | Contents |
 |---|---|---|
 | [`gateway-install.yaml`](gateway-install.yaml) | **Supervisor**, in the VKS cluster's Supervisor namespace | `AddonConfig` + `AddonInstall`: installs the controller and CRDs into `vmware-vks-agentgateway-system` |
-| [`resources/kustomization.yaml`](resources/kustomization.yaml) | **VKS guest cluster** | Lists the four resource files below; `kubectl apply -k resources` applies them together |
+| [`resources/kustomization.yaml`](resources/kustomization.yaml) | **VKS guest cluster** | Lists the resource files below (except `prometheus-expose.yaml`); `kubectl apply -k resources` applies them together |
 | [`resources/gateway.yaml`](resources/gateway.yaml) | VKS guest cluster | Namespace, proxy parameters, model price catalog ConfigMap, `Gateway`, Gateway-level policies (`model-header`, `frontend-limits`) |
 | [`resources/models.yaml`](resources/models.yaml) | VKS guest cluster | Llama backends, `/v1` and `/v1/models` routes, per-model limits |
 | [`resources/mcp.yaml`](resources/mcp.yaml) | VKS guest cluster | MCP backend, `/mcp` route, tool filter |
 | [`resources/security.yaml`](resources/security.yaml) | VKS guest cluster | `runai-api-keys` policy: API keys for `/v1` and `/mcp` (needs the Secret) |
+| [`resources/monitoring.yaml`](resources/monitoring.yaml) | VKS guest cluster | `PodMonitor` so the in-cluster Prometheus scrapes the proxy (needs the Prometheus Operator CRDs) |
+| [`resources/prometheus-expose.yaml`](resources/prometheus-expose.yaml) | VKS guest cluster, **not** in the kustomization | `LoadBalancer` Service that exposes Prometheus to a Grafana in another cluster |
 | [`create-api-keys.ps1`](create-api-keys.ps1) / [`create-api-keys.sh`](create-api-keys.sh) | Your workstation, against the guest cluster | Generate random keys and create/update the `runai-api-keys` Secret |
+| [`tls/create-self-signed-cert.ps1`](tls/create-self-signed-cert.ps1), [`tls/tls.yaml`](tls/tls.yaml) | VKS guest cluster, gateway namespace | Self-signed certificate in Secret `agentgateway-tls` for the HTTPS listener (script uses openssl; the yaml needs cert-manager) |
+| [`kagent/kagent.yaml`](kagent/kagent.yaml), [`kagent/kagent-values.yaml`](kagent/kagent-values.yaml) | VKS guest cluster, `kagent` namespace | kagent `ModelConfig`s and `RemoteMCPServer` that use the gateway (see [kagent](#kagent)) |
+| [`kagent/kagent-monitoring.yaml`](kagent/kagent-monitoring.yaml) | VKS guest cluster, `kagent` namespace | ServiceMonitors and RBAC so Prometheus scrapes the kagent controller and tool server (needs `controller.metrics.enabled` in the values file) |
+| [`kagent/kagent-expose.yaml`](kagent/kagent-expose.yaml) | VKS guest cluster, `kagent` namespace | HTTPRoute and API-key policy that expose agents (A2A) through the gateway |
+
+## Blueprint (VCF Automation)
+
+`toolkit/` turns this install into a VCF Automation blueprint: the two Run:ai cluster blueprints in
+`../blueprints/` now install the gateway and kagent as day 1, and `AI-Gateway-*.yaml` there are the day-2
+actions (add model, add provider, set limits, API keys, MCP servers). The models and MCP servers are
+kept as data (`toolkit/render-catalog.sh` renders them into the same resources as `resources/models.yaml` and
+`resources/mcp.yaml`). **Draft, not run from a blueprint yet.** Details: `../blueprints/README.md`.
 
 ## Install
 
@@ -173,6 +208,89 @@ kubectl get agentgatewaypolicy <name> -n vmware-vks-agentgateway-system \
 ```
 
 `Accepted` and `Attached` must both be `True`.
+
+### Optional: HTTPS with a self-signed certificate
+
+The gateway listens on plain HTTP :8080. `resources/gateway.yaml` also has an `https`
+listener on :8443 that terminates TLS with the Secret `agentgateway-tls`. Create that Secret
+first. Without cert-manager (the case on the test cluster) use the script, which runs
+openssl and creates the Secret; it writes `agentgateway.crt`, the certificate clients must
+trust:
+
+```powershell
+.\tls\create-self-signed-cert.ps1 -GatewayIp 192.168.16.154 -DnsNames gateway.pse.lab   # DnsNames optional
+kubectl apply -k resources                     # adds the listener
+kubectl get gateway agentgateway-proxy -n vmware-vks-agentgateway-system -o jsonpath='{.status.listeners}'
+kubectl get svc agentgateway-proxy -n vmware-vks-agentgateway-system   # PORT(S) shows 8080 and 8443
+curl.exe --cacert agentgateway.crt https://<gateway-ip>:8443/v1/models
+```
+
+With cert-manager, [`tls/tls.yaml`](tls/tls.yaml) creates a self-signed CA and the same
+Secret instead. The certificate is only valid for the IP and DNS names it was made with: a
+mismatch fails verification even with the certificate trusted (`curl.exe -k` skips the
+check for a quick test). In-cluster clients such as kagent can keep using the plain HTTP
+Service. Open WebUI and the kagent Pipe need the certificate in their trust store, or SSL
+verification turned off, to use https. Tested: the https listener works with the self-signed script. The http listener stays, so nothing
+existing changes.
+
+## Metrics and Grafana
+
+The proxy serves Prometheus metrics on `:15020/metrics` (the controller on `:9092`). The
+Run:ai blueprint already installs `kube-prometheus-stack` in the `monitoring` namespace
+of this cluster, so the plan is: scrape the proxy there, then let a Grafana in another
+cluster use that Prometheus as a datasource.
+
+1. **Scrape the proxy.** `resources/monitoring.yaml` is a `PodMonitor` for port 15020. It
+   is part of `kubectl apply -k resources` and **tested**. It holds two
+   `PodMonitor`s: the proxy (`:15020`, selected by `gateway.networking.k8s.io/gateway-name`)
+   and the controller (`:9092`, selected by `app.kubernetes.io/name=agentgateway`); both
+   selectors match the pod labels seen on this cluster. Before applying, check the two
+   things its header still lists: the `release: kube-prometheus-stack` label that the
+   chart's default selector requires, and whether the Prometheus Operator accepts
+   `portNumber`.
+2. **Confirm Prometheus sees it.** Port-forward Prometheus and open Status > Targets:
+   ```bash
+   kubectl port-forward svc/kube-prometheus-stack-prometheus -n monitoring 9090
+   ```
+   The proxy target should be `UP`. After some chat requests,
+   `agentgateway_gen_ai_client_token_usage_sum` should return data (labels include
+   `gen_ai_token_type`, `gen_ai_request_model`).
+3. **Expose Prometheus to the other cluster** (option A).
+   `resources/prometheus-expose.yaml` is a second `LoadBalancer` Service for the
+   Prometheus pod. It is **not** in the kustomization on purpose; apply it with
+   `kubectl apply -f resources/prometheus-expose.yaml`. Prometheus has no authentication
+   and the Service makes all of its metrics (vLLM, Run:ai, the cluster) readable, so set
+   `loadBalancerSourceRanges` to the Grafana cluster's address and/or firewall it. Copy the
+   selector from the chart's own Service instead of trusting the draft's labels:
+   ```bash
+   kubectl get svc kube-prometheus-stack-prometheus -n monitoring -o jsonpath='{.spec.selector}'
+   kubectl get svc prometheus-external -n monitoring          # EXTERNAL-IP
+   ```
+4. **Add the datasource in the other Grafana:** type Prometheus, URL
+   `http://<EXTERNAL-IP>:9090`. If you already have a datasource pointing at this
+   cluster's Prometheus (the vLLM dashboards in `../observability/` need one),
+   the proxy metrics are available through it once step 1 works.
+
+Alternatives if you do not want inbound access to Prometheus: have it `remote_write` to a
+Prometheus or Mimir in the other cluster, or have a Prometheus there scrape a `LoadBalancer`
+Service in front of the proxy's port 15020 (the metrics are also unauthenticated).
+
+**Dashboard.** `../observability/agentgateway-llm-cost-dashboard.json` (see
+`agentgateway-llm-cost-README.md` next to it) is a Grafana dashboard that uses these
+metrics: estimated spend per model and over time, tokens and requests per model, with
+prices set in dashboard variables. Tested in Grafana.
+
+**Spend estimate from the metrics.** The docs name no cost metric, only the token metric,
+so cost is computed from token counts and your own prices (placeholders below, per 1M
+tokens). The counters reset when the proxy pod restarts.
+
+```promql
+(
+  sum by (gen_ai_request_model) (increase(agentgateway_gen_ai_client_token_usage_sum{gen_ai_token_type="input"}[24h])) / 1000000 * <INPUT_PRICE_PER_1M>
+) + (
+  sum by (gen_ai_request_model) (increase(agentgateway_gen_ai_client_token_usage_sum{gen_ai_token_type="output"}[24h])) / 1000000 * <OUTPUT_PRICE_PER_1M>
+)
+```
 
 ## MCP server
 
@@ -275,7 +393,7 @@ route) and **`/mcp`** (the `mcp` route), with one shared key list from the
 stays open because it is a separate route that only lists model names; add the
 `models-list` route as a third `targetRef` to protect it too. The policy sets a
 different field from `rateLimit`, so it merges with the per-model limits, and it is
-independent of the MCP tool filter. Drafted, not yet tested on 1.3.1.
+independent of the MCP tool filter. Tested on 1.3.1.
 
 PowerShell:
 ```powershell
@@ -302,6 +420,109 @@ WebUI takes the key in the connection's API key field.
 To rotate or add a key, re-run the script (it replaces the whole Secret, so include
 every name you still need).
 
+## kagent
+
+[kagent](https://kagent.dev) runs agents in the cluster. It uses the gateway as an
+OpenAI-compatible provider, so its LLM calls get the same routing, limits and metrics as
+any other client. Field names below come from the kagent docs (`kagent.dev/v1alpha2`);
+the install and objects were applied on a live cluster (kagent chart 0.10.7): both
+ModelConfigs report `Accepted` and the `RemoteMCPServer` is accepted. An agent chat through
+the gateway and the Kubernetes tool example in step 5 have been tested.
+
+1. Install kagent **pinned to 0.10.7**. The newest chart (unpinned) needs an external
+   PostgreSQL plus the separate Substrate component (`ate-system`); without them the
+   controller hangs in `ContainerCreating` (missing `kagent-postgres-*` Secrets) and then
+   exits with `dial ate-api ... context deadline exceeded`. In 0.10.7 the defaults are
+   `substrate.enabled: false` and a bundled demo PostgreSQL (`database.postgres.bundled.enabled:
+   true`), so nothing else is needed. `providers: null` stops the chart creating its own
+   default ModelConfig and Secret:
+   ```bash
+   helm install kagent-crds oci://ghcr.io/kagent-dev/kagent/helm/kagent-crds \
+     -n kagent --create-namespace --version 0.10.7
+   helm install kagent oci://ghcr.io/kagent-dev/kagent/helm/kagent -n kagent \
+     --version 0.10.7 -f kagent/kagent-values.yaml
+   ```
+   The bundled database is for dev/eval only; for production set `database.postgres.url`.
+2. Create the key kagent sends to the gateway (a key from `create-api-keys`, or any
+   non-empty string while API keys are off), then edit and apply [`kagent/kagent.yaml`](kagent/kagent.yaml):
+   ```bash
+   kubectl create secret generic runai-gateway-key -n kagent \
+     --from-literal=OPENAI_API_KEY=sk-...
+   kubectl apply -f kagent/kagent.yaml   # remove the placeholder Secret from the file first, or it overwrites yours
+   ```
+3. The file defines one `ModelConfig` per model (`openAI.baseUrl` is
+   `http://agentgateway-proxy.vmware-vks-agentgateway-system.svc.cluster.local:8080/v1`; `model`
+   must equal the name the gateway routes on) and a `RemoteMCPServer` for `/mcp`.
+   Pick a ModelConfig when creating an agent in the kagent UI
+   (`kubectl port-forward -n kagent svc/kagent-ui 8080:8080`), or set it on the Agent.
+4. Check: the ModelConfig and RemoteMCPServer should report accepted/ready
+   (`kubectl get modelconfig,remotemcpserver -n kagent`), and a chat in the UI should show
+   up in the gateway's token metrics.
+5. Example: an agent that queries the cluster with the Kubernetes tools.
+   - The `kagent` namespace needs Pod Security `baseline` first (see "Things to watch"),
+     or the agent's pod is never created.
+   - In the UI create an agent, pick one of the ModelConfigs, and in its tools add the
+     Kubernetes tools from **`kagent-tool-server`** (get/describe/list resources, events,
+     logs). The server is created by the chart (`kubectl get remotemcpserver -n kagent`).
+     Do **not** add the built-in `k8s-agent` as a tool: it is not deployed here and the run
+     fails with `failed to resolve agent card ... k8s-agent.kagent: no such host`.
+   - No kubeconfig is needed. The tool server uses its in-cluster ServiceAccount, so it
+     sees the cluster kagent runs in.
+   - Wait for `kubectl get agent -n kagent` to show `Ready True`, then ask something
+     read-only: "List the pods in the vmware-vks-agentgateway-system namespace." Tool
+     calls and their results show in the chat; each LLM call also appears in the gateway's
+     metrics.
+   - A `forbidden` error means the tool server's ServiceAccount lacks permission for that
+     resource; grant it a read-only ClusterRole.
+
+6. Expose the agents outside the cluster through the gateway:
+   [`kagent/kagent-expose.yaml`](kagent/kagent-expose.yaml) adds an HTTPRoute
+   (`/api/a2a` to `kagent-controller:8083`) and an API-key policy. kagent has no auth of
+   its own, so copy the key Secret into `kagent` first (command in the file), then:
+   ```bash
+   kubectl apply -f kagent/kagent-expose.yaml
+   curl -H "Authorization: Bearer <key>" \
+     http://<gateway-ip>:8080/api/a2a/kagent/<agent-name>/.well-known/agent-card.json
+   ```
+   Tested with curl: the agent card and a `message/send` request both work through the gateway
+   with a valid key (`message/send` body: JSON-RPC 2.0, `params.message` with `kind`, `role`,
+   `messageId`, `parts: [{kind: text, text: ...}]`; the answer is in `result.artifacts[].parts[].text`).
+7. Open WebUI: it speaks the OpenAI API, not A2A, so use the Pipe function
+   [`kagent/openwebui-kagent-pipe.py`](kagent/openwebui-kagent-pipe.py). In Open WebUI go to
+   Admin Panel > Functions > +, paste the file, save, enable it, and set the valves
+   (gateway URL, API key, agent names). Each agent then appears in the model list as
+   `kagent: <name>`. Set the Open WebUI **Task Model** (Admin Panel > Settings > Interface)
+   to a normal model, or chat titles and tags are sent to the agent. Tested in Open WebUI: agents answer and appear in the model list.
+
+8. Monitor kagent itself (the gateway's metrics already include the agents' LLM calls).
+   The controller's metrics are off by default in 0.10.7: `kagent-values.yaml` sets
+   `controller.metrics.enabled: true`, then run `helm upgrade kagent ... --version 0.10.7 -f kagent/kagent-values.yaml`.
+   That creates the `kagent-controller-metrics` Service (HTTPS, 8443, token required).
+   Apply [`kagent/kagent-monitoring.yaml`](kagent/kagent-monitoring.yaml) to bind Prometheus
+   to the metrics-reader role and add ServiceMonitors for the controller and the tool
+   server (`kagent-tools-metrics`, 8085). Tested: `up{namespace="kagent"}` returns 1 for both.
+
+Things to watch:
+- Agents depend on tool calls, which Llama 3.2 1B/3B do badly (same cause as the blank
+  Open WebUI replies). Expect flaky runs; a larger Llama with tool-call parsing enabled in
+  the Run:ai serving config works better.
+- One agent task makes many LLM calls, so the per-model limits (3B: 30 requests/min,
+  10000 tokens/min) can trip quickly. Raise them in `models.yaml` for kagent.
+- If `/mcp` is behind `runai-api-keys`, uncomment `headersFrom` in the RemoteMCPServer.
+- The `kagent` namespace enforces Pod Security `restricted`, which rejects the agent pods
+  the controller creates (the Agent stays `Ready Unknown` and its ReplicaSet reports
+  `FailedCreate`). Relax it and restart the controller:
+  ```bash
+  kubectl label ns kagent pod-security.kubernetes.io/enforce=baseline --overwrite
+  kubectl rollout restart deploy/kagent-controller -n kagent
+  ```
+- With `providers: null` the chart has no default ModelConfig, so the built-in agents
+  (`helm-agent`, `istio-agent`, `cilium-*`, ...) show `Accepted False`. They are unused
+  here and harmless; set an agent's `modelConfigRef` in the chart values to use one.
+- A ModelConfig for a backend that needs no key can omit `apiKeySecret`/`apiKeySecretKey`.
+  For a self-signed endpoint use `spec.tls` (`disableVerify: true`, or `caCertSecretRef` +
+  `caCertSecretKey`); `tls` is rejected on `http://` URLs.
+
 ## Per-model limits
 
 The rules in the `runai-models` `HTTPRoute` are named (`llama-3-1b`, `llama-3-3b`,
@@ -327,6 +548,57 @@ targetRefs:
   quickly to see the cut-off.
 - A model with no policy of its own has no limit. Delete any old route-wide
   `runai-limits` policy, or it applies to every rule.
+
+### How the limits work
+
+Each entry in the `local` list is its own limit, a bucket that refills continuously:
+
+```yaml
+- requests: 60
+  unit: Minutes
+  burst: 10        # applies to this request entry only
+- tokens: 20000
+  unit: Minutes    # no burst set here
+```
+
+**`unit`** is the period the amount is measured over: `requests: 60` with `Minutes` means
+60 requests per minute. It sets the refill rate (60/min is about 1 request per second),
+not a fixed window that resets on the clock minute. After hitting the limit, capacity comes
+back gradually. I believe Seconds and Hours are also accepted; confirm with
+`kubectl explain agentgatewaypolicy.spec.traffic.rateLimit.local.unit`.
+
+**`burst`** is the size of the bucket: how much can be spent at once after a quiet
+period. With `requests: 60/min, burst: 10`, a client can send 10 requests instantly, then
+about 1 per second. It belongs to the entry it is written in, so the `burst` above does not
+affect the token limit. The schema accepts `burst` on a `tokens` entry too, but the default
+bucket size when it is omitted is not documented (it may equal the per-unit amount), and
+neither case has been tested here.
+
+**Request limit:** each request takes one from the bucket. An empty bucket returns 429
+until it refills. This protects the gateway and models from floods.
+
+**Token limit:** counts LLM tokens (input plus output) as reported in the model's response.
+- The cost is unknown until the response arrives, so tokens are charged **after** the
+  response. A request is only checked against what is left when it arrives, so one large
+  request can push the bucket below zero. Later requests get 429 until it refills above zero.
+  That means one long generation can overshoot the limit; the optional `max_tokens` default
+  in `models.yaml` guards against it.
+- Only requests recognised as LLM calls are counted. That is the `runai-routes` policy
+  mapping `/v1/chat/completions` to `Completions`. A request that falls through to
+  `Passthrough` is never counted.
+
+**Scope:** limits are local, so they apply per proxy replica (with N replicas the effective
+limit is N times the value) and are shared by all callers of the model. There is no per-user
+or per-API-key limit in 1.3.1; that needs the global rate limit option with an external
+Redis-backed service.
+
+**Not yet verified:** the token entries have never been exercised (`max_tokens` was 1 in
+the tests, and the 429s came from the request limits), and the after-response charging and
+refill behaviour above are inferred from the docs, not observed. To test the token limit:
+1. Temporarily set `tokens: 300`, `unit: Minutes` on the 3b policy and apply.
+2. Send a few chat requests with `max_tokens: 200`.
+3. The first one or two should succeed, then you should see 429.
+4. Wait a little and retry; requests should succeed again as the bucket refills.
 
 ## Adding a model
 
@@ -417,7 +689,7 @@ From the `AgentgatewayPolicy` `kubectl explain` output. None are configured here
 Field paths are under `spec`; `traffic` policies target a `Gateway` or `HTTPRoute`.
 
 ### Authentication and access (`traffic`)
-- `apiKeyAuthentication` — drafted in `resources/security.yaml` (on `/v1` and `/mcp`). `location` can read a
+- `apiKeyAuthentication` — tested in `resources/security.yaml` (on `/v1` and `/mcp`). `location` can read a
   header (with `prefix`), cookie, query parameter or CEL `expression`; `mode` is
   `Strict`/`Permissive`/`Optional`; keys come from `secretRef` (one Secret) or
   `secretSelector` (`matchLabels`, several Secrets). 1.3.1 has no ConfigMap selector.

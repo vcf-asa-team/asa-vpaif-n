@@ -1,0 +1,15 @@
+{
+  "namespace": "vmware-vks-agentgateway-system",
+  "gateway": "agentgateway-proxy",
+  "fallback": "llama-3-1b",
+  "models": [
+    {"name": "llama-3-1b", "model": "meta-llama/Llama-3.2-1B-Instruct",
+     "host": "kourier-internal.knative-serving.svc.cluster.local", "port": 80, "pathPrefix": "/v1",
+     "serviceHost": "llama-3-1b.runai-asa-project.svc.cluster.local",
+     "requestsPerMinute": 60, "burst": 10, "tokensPerMinute": 20000},
+    {"name": "llama-3-3b", "model": "meta-llama/Llama-3.2-3B-Instruct",
+     "host": "kourier-internal.knative-serving.svc.cluster.local", "port": 80, "pathPrefix": "/v1",
+     "serviceHost": "llama-3-3b.runai-asa-project.svc.cluster.local",
+     "requestsPerMinute": 30, "burst": 5, "tokensPerMinute": 10000}
+  ]
+}

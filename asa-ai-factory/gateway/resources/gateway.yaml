@@ -119,6 +119,21 @@ spec:
       allowedRoutes:
         namespaces:
           from: All
+    # HTTPS (TLS terminated at the gateway). Needs Secret agentgateway-tls in this namespace:
+    # see ../tls/tls.yaml. Without the Secret only this listener is invalid (ResolvedRefs
+    # False); the http listener keeps working. The LoadBalancer Service gets port 8443 too.
+    # Tested with the openssl script (tls/create-self-signed-cert.ps1): listener works.
+    - name: https
+      port: 8443
+      protocol: HTTPS
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: agentgateway-tls
+      allowedRoutes:
+        namespaces:
+          from: All
 ---
 # Routing by model: PreRouting runs before route matching, so it must target the
 # Gateway. Reads the JSON body (buffered up to frontend maxBufferSize, default 2mb)

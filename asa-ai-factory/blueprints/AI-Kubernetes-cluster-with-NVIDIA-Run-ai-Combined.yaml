@@ -148,6 +148,16 @@ inputs:
     title: Knative Operator Chart Version
     description: Knative Operator Helm chart version to install. Must resolve to a Knative Serving release in the 1.19-1.21 range per current Run:ai requirements (check `helm search repo knative-operator/knative-operator --versions`). Only used if Inference support is enabled.
     default: "1.21.0"
+  enableKagent:
+    type: boolean
+    title: Install kagent
+    description: Installs kagent (Kubernetes agent framework, v0.10.x) next to the agentgateway, exposes its A2A endpoint through the gateway with the gateway API keys, and adds Prometheus monitors. The agentgateway itself is always installed.
+    default: true
+  kagentVersion:
+    type: string
+    title: kagent Chart Version
+    description: Helm chart version for kagent and kagent-crds. Pinned to 0.10.7, the last release that does not need an external Postgres. Only used if kagent is enabled.
+    default: "0.10.7"
 resources:
   cciNamespace:
     type: CCI.Supervisor.Namespace
@@ -219,10 +229,6 @@ resources:
                     overrides:
                       - name: vmClass
                         value: ${input.workerVmClassName}
-                      - name: nodePoolLabels
-                        value:
-                          - key: node-pool
-                            value: gpu-worker
                       - name: volumes
                         value:
                           - capacity: 100Gi
@@ -1344,6 +1350,843 @@ resources:
         executionLogs:
           progressMessagePattern: Status:\s*(.*)
           failureMessagePattern: Failure:\s*(.*)
+  cciAgentGatewayAddonConfig:
+    type: CCI.Supervisor.Resource
+    dependsOn:
+      - clusterBootstrap
+    metadata:
+      layoutPosition:
+        - 7
+        - 0
+    properties:
+      context: ${resource.cciNamespace.id}
+      manifest:
+        apiVersion: addons.kubernetes.vmware.com/v1alpha1
+        kind: AddonConfig
+        metadata:
+          name: k8s-cluster-runai-${env.shortDeploymentId}-agentgateway
+          labels:
+            addon.kubernetes.vmware.com/addon-namespace: vmware-system-vks-public
+        spec:
+          values:
+            helmOptions:
+              targetNamespace: vmware-vks-agentgateway-system
+            helmValues:
+              controller:
+                replicaCount: 1
+                logLevel: info
+                xds:
+                  mode: tls
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                limits:
+                  cpu: "1"
+                  memory: 512Mi
+              inferenceExtension:
+                enabled: false
+              monitoring:
+                enabled: false
+  cciAgentGatewayAddonInstall:
+    type: CCI.Supervisor.Resource
+    dependsOn:
+      - cciAgentGatewayAddonConfig
+    metadata:
+      layoutPosition:
+        - 8
+        - 0
+    properties:
+      context: ${resource.cciNamespace.id}
+      manifest:
+        apiVersion: addons.kubernetes.vmware.com/v1alpha1
+        kind: AddonInstall
+        metadata:
+          name: agentgateway-k8s-cluster-runai-${env.shortDeploymentId}
+        spec:
+          addonRef:
+            name: agentgateway
+          clusters:
+            - selector:
+                matchLabels:
+                  cluster.x-k8s.io/cluster-name: k8s-cluster-runai-${env.shortDeploymentId}
+  cciAgentGatewayJob:
+    type: CCI.Supervisor.Resource
+    dependsOn:
+      - cciRunaiClusterJob
+      - cciAgentGatewayAddonInstall
+    createTimeout: 60m
+    metadata:
+      layoutPosition:
+        - 9
+        - 0
+    properties:
+      context: ${resource.cciNamespace.id}
+      manifest:
+        apiVersion: batch/v1
+        kind: Job
+        metadata:
+          name: agentgateway-install-job-${env.shortDeploymentId}
+          finalizers:
+            - foregroundDeletion
+        spec:
+          completions: 1
+          parallelism: 1
+          ttlSecondsAfterFinished: 86400
+          backoffLimit: 0
+          template:
+            spec:
+              containers:
+                - name: agentgateway-installer
+                  image: paif.packages.broadcom.com/tkg-gpu-console:9.0.0.0
+                  volumeMounts:
+                    - name: cluster-kubeconfig-volume
+                      mountPath: /etc/vks-kubeconfig
+                      readOnly: true
+                  command:
+                    - /bin/bash
+                    - '-c'
+                  args:
+                    - |
+                      #!/bin/bash
+                      export HTTP_PROXY=${variable.httpProxy}
+                      export HTTPS_PROXY=${variable.httpsProxy}
+                      export NO_PROXY=${variable.noProxy}
+                      export ENABLE_KAGENT="${input.enableKagent}"
+                      export KAGENT_VERSION="${input.kagentVersion}"
+                      export KUBECONFIG=/etc/vks-kubeconfig/k8s-cluster-kubeconfig-admin
+                      # >>> agw-toolkit (generated by asa-ai-factory/gateway/toolkit/embed-toolkit.py - do not edit here)
+                      mkdir -p /tmp/agw && cd /tmp/agw
+                      cat > /tmp/agw/render-catalog.sh <<'AGW_EOF_1'
+                      #!/usr/bin/env bash
+                      # Renders the agentgateway model resources from a catalog, as a Kubernetes List (JSON) on
+                      # stdout. Same resources as resources/models.yaml, generated from data:
+                      #   ./render-catalog.sh catalog.json | kubectl apply -f -
+                      # Used by the blueprints (day 1 seeds the catalog, day-2 blueprints edit it and re-render).
+                      # Needs only bash and jq. NOTE: no dollar-brace sequences in this file - the blueprint
+                      # template engine would try to evaluate them.
+                      #
+                      # catalog.json:
+                      #   { "namespace": "vmware-vks-agentgateway-system", "gateway": "agentgateway-proxy",
+                      #     "fallback": "llama-3-1b",                      # model name that gets unmatched /v1 requests
+                      #     "models": [ {
+                      #        "name": "llama-3-3b",                       # backend, route rule and policy name
+                      #        "model": "meta-llama/Llama-3.2-3B-Instruct",# the name clients send / upstream model
+                      #        "host": "kourier-internal.knative-serving.svc.cluster.local", "port": 80,
+                      #        "pathPrefix": "/v1",
+                      #        "serviceHost": "llama-3-3b.runai-asa-project.svc.cluster.local",  # Host header (Knative)
+                      #        "plainHttp": false,                         # true = plain HTTP proxy backend (static + URL rewrite), no LLM parsing or token counting
+                      #        "provider": "openai",                       # ai.provider key; default openai
+                      #        "tls": false, "insecureSkipVerify": false, "apiKeySecret": "",  # external providers: TLS (+ skip cert check) + Secret with key
+                      #        "requestsPerMinute": 30, "burst": 5, "tokensPerMinute": 10000   # 0/absent = no limit
+                      #     } ],
+                      #     "mcpTargets": [ {"name": "web-search", "host": "10.0.0.5", "port": 8007, "path": "/mcp", "protocol": "StreamableHTTP"} ],
+                      #     "mcpTools": ["web_search"],                    # tool allow-list (empty = all tools visible)
+                      #     "kagent": true }                              # also create a kagent ModelConfig per model
+                      set -euo pipefail
+                      CATALOG="$1"
+
+                      jq '
+                        def lbl: {"app.kubernetes.io/managed-by": "agw-catalog"};
+                        def ns: (.namespace // "vmware-vks-agentgateway-system");
+                        # route filters: plainHttp models rewrite host and path prefix, Knative models rewrite the Host header
+                        def rw($m): if ($m.plainHttp // false) then
+                            [{type: "URLRewrite", urlRewrite: ({hostname: $m.host} + (if $m.pathPrefix then {path: {type: "ReplacePrefixMatch", replacePrefixMatch: $m.pathPrefix}} else {} end))}]
+                          elif $m.serviceHost then [{type: "URLRewrite", urlRewrite: {hostname: $m.serviceHost}}]
+                          else [] end;
+                        . as $c
+                        | if ($c.models | length) == 0 and (($c.mcpTargets // []) | length) == 0 then {apiVersion: "v1", kind: "List", items: []} else
+                        (($c.models | length) > 0) as $hasModels
+                        | ($c.gateway // "agentgateway-proxy") as $gw
+                        | ($c.fallback // ($c.models[0].name)) as $fb
+                        | ($c.models | map(select(.name == $fb)) | .[0]) as $fbm
+                        | {apiVersion: "v1", kind: "List", items: (
+                            # one backend per model
+                            [ $c.models[] | . as $m
+                              | ($m.provider // "openai") as $prov
+                              | {apiVersion: "agentgateway.dev/v1alpha1", kind: "AgentgatewayBackend",
+                                 metadata: {name: $m.name, namespace: ($c|ns), labels: lbl},
+                                 spec: ((if ($m.plainHttp // false) then {static: {host: $m.host, port: ($m.port // 80)}}
+                                        else {ai: {provider: ({($prov): {model: $m.model}}
+                                       + (if $m.host then {host: $m.host, port: ($m.port // 80)} else {} end)
+                                       + (if $m.pathPrefix then {pathPrefix: $m.pathPrefix} else {} end))}} end)
+                                       + (if ($m.tls // false) or (($m.apiKeySecret // "") != "") then
+                                           {policies: ({}
+                                             + (if ($m.tls // false) then {tls: ({sni: $m.host} + (if ($m.insecureSkipVerify // false) then {insecureSkipVerify: "All"} else {} end))} else {} end)
+                                             + (if (($m.apiKeySecret // "") != "") then {auth: {secretRef: {name: $m.apiKeySecret}}} else {} end))}
+                                          else {} end))} ]
+                            # the /v1 route: one named rule per model, then the fallback
+                            + (if $hasModels then ( [ {apiVersion: "gateway.networking.k8s.io/v1", kind: "HTTPRoute",
+                                 metadata: {name: "runai-models", namespace: ($c|ns), labels: lbl},
+                                 spec: {parentRefs: [{name: $gw}],
+                                   rules: (
+                                     [ $c.models[] | . as $m | {name: $m.name,
+                                         matches: [{path: {type: "PathPrefix", value: "/v1"},
+                                                    headers: [{name: "x-model", type: "Exact", value: $m.model}]}],
+                                         backendRefs: [{group: "agentgateway.dev", kind: "AgentgatewayBackend", name: $m.name}]}
+                                       + (if (rw($m) | length) > 0 then {filters: rw($m)} else {} end) ]
+                                     + [ {name: "fallback",
+                                          matches: [{path: {type: "PathPrefix", value: "/v1"}}],
+                                          backendRefs: [{group: "agentgateway.dev", kind: "AgentgatewayBackend", name: $fb}]}
+                                         + (if (rw($fbm) | length) > 0 then {filters: rw($fbm)} else {} end) ])}} ]
+                            # static /v1/models
+                              + [ {apiVersion: "gateway.networking.k8s.io/v1", kind: "HTTPRoute",
+                                 metadata: {name: "models-list", namespace: ($c|ns), labels: lbl},
+                                 spec: {parentRefs: [{name: $gw}],
+                                        rules: [{matches: [{path: {type: "Exact", value: "/v1/models"}}]}]}},
+                                {apiVersion: "agentgateway.dev/v1alpha1", kind: "AgentgatewayPolicy",
+                                 metadata: {name: "models-list-response", namespace: ($c|ns), labels: lbl},
+                                 spec: {targetRefs: [{group: "gateway.networking.k8s.io", kind: "HTTPRoute", name: "models-list"}],
+                                        traffic: {headerModifiers: {response: {set: [{name: "content-type", value: "application/json"}]}},
+                                                  directResponse: {status: 200,
+                                                    headers: [{name: "content-type", value: "application/json"}],
+                                                    body: ({object: "list", data: [ $c.models[] | {id: .model, object: "model", created: 1700000000, owned_by: "runai"} ]} | tojson)}}}},
+                                {apiVersion: "agentgateway.dev/v1alpha1", kind: "AgentgatewayPolicy",
+                                 metadata: {name: "runai-routes", namespace: ($c|ns), labels: lbl},
+                                 spec: {targetRefs: [{group: "gateway.networking.k8s.io", kind: "HTTPRoute", name: "runai-models"}],
+                                        backend: {ai: {routes: {"/v1/chat/completions": "Completions", "/v1/completions": "Completions", "*": "Passthrough"}}}}} ]
+                            ) else [] end)
+                            # MCP servers: one backend with a target per server, the /mcp route, optional tool allow-list
+                            + (if (($c.mcpTargets // []) | length) > 0 then
+                                [ {apiVersion: "agentgateway.dev/v1alpha1", kind: "AgentgatewayBackend",
+                                   metadata: {name: "mcp-servers", namespace: ($c|ns), labels: lbl},
+                                   spec: {mcp: {sessionRouting: "Stateful", failureMode: "FailOpen",
+                                     targets: [ $c.mcpTargets[] | {name: .name, static: {host: .host, port: .port, path: (.path // "/mcp"), protocol: (.protocol // "StreamableHTTP")}} ]}}},
+                                  {apiVersion: "gateway.networking.k8s.io/v1", kind: "HTTPRoute",
+                                   metadata: {name: "mcp", namespace: ($c|ns), labels: lbl},
+                                   spec: {parentRefs: [{name: $gw}],
+                                     rules: [{name: "mcp", matches: [{path: {type: "PathPrefix", value: "/mcp"}}],
+                                              backendRefs: [{group: "agentgateway.dev", kind: "AgentgatewayBackend", name: "mcp-servers"}]}]}} ]
+                                + (if (($c.mcpTools // []) | length) > 0 then
+                                    [ {apiVersion: "agentgateway.dev/v1alpha1", kind: "AgentgatewayPolicy",
+                                       metadata: {name: "mcp-tool-access", namespace: ($c|ns), labels: lbl},
+                                       spec: {targetRefs: [{group: "agentgateway.dev", kind: "AgentgatewayBackend", name: "mcp-servers"}],
+                                              backend: {mcp: {authorization: {action: "Allow",
+                                                policy: {matchExpressions: [ $c.mcpTools[] | "mcp.tool.name == \"" + . + "\"" ]}}}}}} ]
+                                   else [] end)
+                               else [] end)
+                            # kagent ModelConfig per model (only when the catalog sets "kagent": true and kagent is installed)
+                            + (if ($c.kagent // false) then
+                                [ $c.models[] | . as $m | {apiVersion: "kagent.dev/v1alpha2", kind: "ModelConfig",
+                                    metadata: {name: ("runai-" + $m.name), namespace: "kagent", labels: lbl},
+                                    spec: {provider: "OpenAI", model: $m.model, apiKeySecret: "runai-gateway-key", apiKeySecretKey: "OPENAI_API_KEY",
+                                           openAI: {baseUrl: ("http://" + $gw + "." + ($c|ns) + ".svc.cluster.local:8080/v1")}}} ]
+                               else [] end)
+                            # kagent RemoteMCPServer pointing at the gateway mcp route (once, when kagent is on and an MCP server exists).
+                            # The Secret runai-gateway-auth (key Authorization = "Bearer <kagent key>") is created by apply-catalog.sh.
+                            + (if ($c.kagent // false) and (($c.mcpTargets // []) | length) > 0 then
+                                [ {apiVersion: "kagent.dev/v1alpha2", kind: "RemoteMCPServer",
+                                   metadata: {name: "agentgateway-mcp", namespace: "kagent", labels: lbl},
+                                   spec: {description: ("MCP tools exposed through agentgateway: " + ($c.mcpTargets | map(.name) | join(", "))),
+                                          url: ("http://" + $gw + "." + ($c|ns) + ".svc.cluster.local:8080/mcp"),
+                                          protocol: "STREAMABLE_HTTP",
+                                          headersFrom: [{name: "Authorization", valueFrom: {type: "Secret", name: "runai-gateway-auth", key: "Authorization"}}]}} ]
+                               else [] end)
+                            # per-model limits (only for models that set at least one)
+                            + [ $c.models[] | . as $m
+                                | select((($m.requestsPerMinute // 0) > 0) or (($m.tokensPerMinute // 0) > 0))
+                                | {apiVersion: "agentgateway.dev/v1alpha1", kind: "AgentgatewayPolicy",
+                                   metadata: {name: ("runai-limits-" + $m.name), namespace: ($c|ns), labels: lbl},
+                                   spec: {targetRefs: ([{group: "gateway.networking.k8s.io", kind: "HTTPRoute", name: "runai-models", sectionName: $m.name}]
+                                                       + (if $m.name == $fb then [{group: "gateway.networking.k8s.io", kind: "HTTPRoute", name: "runai-models", sectionName: "fallback"}] else [] end)),
+                                          traffic: {rateLimit: {local: (
+                                            (if ($m.requestsPerMinute // 0) > 0 then [{requests: $m.requestsPerMinute, unit: "Minutes", burst: ($m.burst // 1)}] else [] end)
+                                            + (if ($m.tokensPerMinute // 0) > 0 then [{tokens: $m.tokensPerMinute, unit: "Minutes"}] else [] end))}}}} ]
+                          )}
+                        end
+                      ' "$CATALOG"
+                      AGW_EOF_1
+                      cat > /tmp/agw/apply-catalog.sh <<'AGW_EOF_2'
+                      #!/usr/bin/env bash
+                      # Applies the catalog stored in ConfigMap agw-catalog (key catalog.json) to the cluster:
+                      # renders it (render-catalog.sh, same directory), applies the result, then deletes
+                      # catalog-managed resources that are no longer in it (label app.kubernetes.io/managed-by=agw-catalog).
+                      # Run with KUBECONFIG pointing at the VKS cluster. NOTE: no dollar-brace sequences here.
+                      set -euo pipefail
+                      NS="$(printenv AGW_NAMESPACE || echo vmware-vks-agentgateway-system)"
+                      DIR="$(cd "$(dirname "$0")" && pwd)"
+                      WORK="$(mktemp -d)"
+
+                      kubectl -n "$NS" get configmap agw-catalog -o jsonpath='{.data.catalog\.json}' > "$WORK/catalog.json"
+                      bash "$DIR/render-catalog.sh" "$WORK/catalog.json" > "$WORK/rendered.json"
+
+                      # kagent reaches /mcp with the kagent gateway key; kagent wants the full header value in a Secret
+                      if [ "$(jq -r '.kagent // false' "$WORK/catalog.json")" = "true" ] && kubectl get namespace kagent >/dev/null 2>&1; then
+                        KKEY="$(kubectl -n "$NS" get secret runai-api-keys -o jsonpath='{.data.kagent}' 2>/dev/null | base64 -d || true)"
+                        if [ -n "$KKEY" ]; then
+                          kubectl -n kagent create secret generic runai-gateway-auth --from-literal=Authorization="Bearer $KKEY" \
+                            --dry-run=client -o yaml | kubectl apply -f -
+                        else
+                          echo "Status: no kagent entry in runai-api-keys; kagent will not be able to call /mcp"
+                        fi
+                      fi
+
+                      COUNT=$(jq '.items | length' "$WORK/rendered.json")
+                      if [ "$COUNT" -gt 0 ]; then
+                        kubectl apply -f "$WORK/rendered.json"
+                      fi
+
+                      # prune: anything managed by the catalog that is not in the rendered set
+                      jq -r '.items[] | (.kind | ascii_downcase) + "/" + .metadata.name' "$WORK/rendered.json" | sort > "$WORK/want.txt"
+                      for res in agentgatewaybackends.agentgateway.dev agentgatewaypolicies.agentgateway.dev httproutes.gateway.networking.k8s.io; do
+                        kubectl -n "$NS" get "$res" -l app.kubernetes.io/managed-by=agw-catalog -o name 2>/dev/null \
+                          | sed -E 's#^([a-z]+)\.[^/]*/#\1/#' | sort > "$WORK/have.txt" || true
+                        comm -13 "$WORK/want.txt" "$WORK/have.txt" | while read -r gone; do
+                          [ -z "$gone" ] && continue
+                          echo "Status: Removing $gone (no longer in the catalog)"
+                          kubectl -n "$NS" delete "$gone" --ignore-not-found
+                        done
+                      done
+                      # kagent ModelConfigs and the RemoteMCPServer live in the kagent namespace
+                      if [ "$(jq -r '.kagent // false' "$WORK/catalog.json")" = "true" ]; then
+                        for kres in modelconfigs.kagent.dev remotemcpservers.kagent.dev; do
+                          kubectl -n kagent get "$kres" -l app.kubernetes.io/managed-by=agw-catalog -o name 2>/dev/null \
+                            | sed -E 's#^([a-z]+)\.[^/]*/#\1/#' | sort > "$WORK/have.txt" || true
+                          comm -13 "$WORK/want.txt" "$WORK/have.txt" | while read -r gone; do
+                            [ -z "$gone" ] && continue
+                            echo "Status: Removing $gone (no longer in the catalog)"
+                            kubectl -n kagent delete "$gone" --ignore-not-found
+                          done
+                        done
+                      fi
+                      rm -rf "$WORK"
+                      echo "Status: catalog applied ($COUNT resources)"
+                      AGW_EOF_2
+                      cat > /tmp/agw/catalog-edit.sh <<'AGW_EOF_3'
+                      #!/usr/bin/env bash
+                      # Edits the catalog in ConfigMap agw-catalog, then re-applies it with apply-catalog.sh.
+                      #   catalog-edit.sh upsert-model '<json object for one model>'
+                      #   catalog-edit.sh remove-model <name>
+                      #   catalog-edit.sh set-fallback <name>
+                      #   catalog-edit.sh patch-model <name> '<json with the fields to change>'
+                      #   catalog-edit.sh upsert-mcp '<json target: name, host, port, path, protocol>'
+                      #   catalog-edit.sh remove-mcp <name>
+                      #   catalog-edit.sh set-mcp-tools '<json array of tool names>' 
+                      # Run with KUBECONFIG pointing at the VKS cluster. NOTE: no dollar-brace sequences here.
+                      set -euo pipefail
+                      NS="$(printenv AGW_NAMESPACE || echo vmware-vks-agentgateway-system)"
+                      DIR="$(cd "$(dirname "$0")" && pwd)"
+                      # Refuse to start from nothing: applying a catalog that lacks the existing models would
+                      # overwrite the runai-models route and drop them. Seed agw-catalog first (blueprints/README.md).
+                      CUR="$(kubectl -n "$NS" get configmap agw-catalog -o jsonpath='{.data.catalog\.json}' 2>/dev/null || true)"
+                      [ -n "$CUR" ] || { echo "Failure: ConfigMap agw-catalog not found in $NS; seed it with the models that already exist first"; exit 1; }
+
+                      case "$1" in
+                        upsert-model)
+                          NEW=$(printf '%s' "$CUR" | jq --argjson m "$2" '
+                            .models = ((.models // []) | map(select(.name != $m.name)) + [$m])
+                            | if (.fallback // "") == "" then .fallback = $m.name else . end') ;;
+                        remove-model)
+                          NEW=$(printf '%s' "$CUR" | jq --arg n "$2" '
+                            .models = ((.models // []) | map(select(.name != $n)))
+                            | if .fallback == $n then .fallback = (.models[0].name // "") else . end') ;;
+                        set-fallback)
+                          NEW=$(printf '%s' "$CUR" | jq --arg n "$2" '
+                            if ((.models // []) | map(.name) | index($n)) then .fallback = $n else error("unknown model " + $n) end') ;;
+                        patch-model)
+                          NEW=$(printf '%s' "$CUR" | jq --arg n "$2" --argjson p "$3" '
+                            if ((.models // []) | map(.name) | index($n)) then .models |= map(if .name == $n then . + $p else . end)
+                            else error("unknown model " + $n) end') ;;
+                        upsert-mcp)
+                          NEW=$(printf '%s' "$CUR" | jq --argjson t "$2" '.mcpTargets = ((.mcpTargets // []) | map(select(.name != $t.name)) + [$t])') ;;
+                        remove-mcp)
+                          NEW=$(printf '%s' "$CUR" | jq --arg n "$2" '.mcpTargets = ((.mcpTargets // []) | map(select(.name != $n)))') ;;
+                        set-mcp-tools)
+                          NEW=$(printf '%s' "$CUR" | jq --argjson t "$2" '.mcpTools = $t') ;;
+                        *) echo "Failure: unknown action $1"; exit 1 ;;
+                      esac
+
+                      kubectl -n "$NS" create configmap agw-catalog --from-literal=catalog.json="$NEW" --dry-run=client -o yaml | kubectl apply -f -
+                      bash "$DIR/apply-catalog.sh"
+                      AGW_EOF_3
+                      cat > /tmp/agw/bootstrap.sh <<'AGW_EOF_4'
+                      #!/usr/bin/env bash
+                      # Day-1 bootstrap, run by the blueprint Job INSIDE the VKS cluster (KUBECONFIG already set)
+                      # after the agentgateway add-on was requested on the Supervisor. Files it needs are written
+                      # next to it (see embed-toolkit.py): render-catalog.sh, apply-catalog.sh, catalog-edit.sh and
+                      # the yaml files. Environment: ENABLE_KAGENT (true/false), KAGENT_VERSION.
+                      # Prints "Status:" / "Failure:" lines (the blueprint turns them into progress messages).
+                      # DRAFT: written from the steps tested by hand; not run end to end yet.
+                      # NOTE: no dollar-brace sequences in this file (the blueprint template engine evaluates them).
+                      DIR="$(cd "$(dirname "$0")" && pwd)"
+                      NS=vmware-vks-agentgateway-system
+                      ENABLE_KAGENT="$(printenv ENABLE_KAGENT || echo true)"
+                      KAGENT_VERSION="$(printenv KAGENT_VERSION || echo 0.10.7)"
+                      fail() { echo "Failure: $1"; exit 1; }
+
+                      echo "Status: Waiting for the agentgateway add-on CRDs"
+                      for i in $(seq 1 120); do
+                        kubectl get crd agentgatewaypolicies.agentgateway.dev >/dev/null 2>&1 && break
+                        sleep 15
+                      done
+                      kubectl get crd agentgatewaypolicies.agentgateway.dev >/dev/null 2>&1 || fail "agentgateway CRDs did not appear (check the AddonInstall on the Supervisor)"
+                      kubectl wait --for=condition=Established crd/agentgatewaypolicies.agentgateway.dev --timeout=120s || fail "CRDs not established"
+
+                      echo "Status: Waiting for the agentgateway controller"
+                      for i in $(seq 1 60); do
+                        kubectl get namespace $NS >/dev/null 2>&1 && kubectl -n $NS get deploy -o name 2>/dev/null | grep -q . && break
+                        sleep 10
+                      done
+                      kubectl -n $NS wait --for=condition=Available deployment --all --timeout=600s || fail "agentgateway controller not available"
+
+                      echo "Status: Creating the Gateway (http 8080, https 8443)"
+                      kubectl apply -f "$DIR/gateway.yaml" || fail "could not apply the Gateway"
+
+                      echo "Status: Waiting for the Gateway LoadBalancer IP"
+                      GW_IP=""
+                      for i in $(seq 1 60); do
+                        GW_IP=$(kubectl -n $NS get svc agentgateway-proxy -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null)
+                        [ -n "$GW_IP" ] && break
+                        sleep 10
+                      done
+                      [ -n "$GW_IP" ] || fail "Gateway Service got no LoadBalancer IP"
+                      echo "Status: Gateway IP is $GW_IP"
+
+                      if ! kubectl -n $NS get secret agentgateway-tls >/dev/null 2>&1; then
+                        echo "Status: Creating a self-signed certificate for $GW_IP"
+                        T=$(mktemp -d)
+                        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 365 \
+                          -keyout "$T/tls.key" -out "$T/tls.crt" -subj "/CN=agentgateway-proxy" \
+                          -addext "subjectAltName=IP:$GW_IP,DNS:agentgateway-proxy.$NS.svc.cluster.local" || fail "openssl failed"
+                        kubectl -n $NS create secret tls agentgateway-tls --cert="$T/tls.crt" --key="$T/tls.key" || fail "could not create the TLS secret"
+                        rm -rf "$T"
+                      fi
+
+                      if ! kubectl -n $NS get secret runai-api-keys >/dev/null 2>&1; then
+                        echo "Status: Creating API keys (entries: admin, kagent)"
+                        kubectl -n $NS create secret generic runai-api-keys \
+                          --from-literal=admin="sk-$(openssl rand -hex 20)" \
+                          --from-literal=kagent="sk-$(openssl rand -hex 20)" || fail "could not create the API key secret"
+                      fi
+                      kubectl apply -f "$DIR/security.yaml" || fail "could not apply the API key policy"
+
+                      echo "Status: Installing the model catalog tools"
+                      kubectl -n $NS create configmap agw-toolkit \
+                        --from-file="$DIR/render-catalog.sh" --from-file="$DIR/apply-catalog.sh" --from-file="$DIR/catalog-edit.sh" \
+                        --dry-run=client -o yaml | kubectl apply -f - || fail "could not store the toolkit"
+                      if ! kubectl -n $NS get configmap agw-catalog >/dev/null 2>&1; then
+                        KAGENT_FLAG=false; [ "$ENABLE_KAGENT" = "true" ] && KAGENT_FLAG=true
+                        kubectl -n $NS create configmap agw-catalog --from-literal=catalog.json="{\"models\":[],\"kagent\":$KAGENT_FLAG}" || fail "could not create the catalog"
+                      fi
+
+                      if kubectl get crd podmonitors.monitoring.coreos.com >/dev/null 2>&1; then
+                        echo "Status: Adding Prometheus monitors for the gateway"
+                        kubectl apply -f "$DIR/monitoring.yaml" || echo "Status: monitoring.yaml failed (continuing)"
+                      fi
+
+                      if [ "$ENABLE_KAGENT" = "true" ]; then
+                        echo "Status: Installing kagent $KAGENT_VERSION"
+                        kubectl create namespace kagent --dry-run=client -o yaml | kubectl apply -f -
+                        kubectl label namespace kagent pod-security.kubernetes.io/enforce=baseline --overwrite
+                        helm upgrade -i kagent-crds oci://ghcr.io/kagent-dev/kagent/helm/kagent-crds -n kagent --version "$KAGENT_VERSION" || fail "kagent CRDs install failed"
+                        # helm and kubectl cache API discovery; the copy taken before the kagent CRDs existed does not know
+                        # kagent.dev, so the release fails with "no matches for kind Agent". Wait for the CRDs, drop the
+                        # discovery caches (not ~/.cache/helm: it holds repo data) and retry.
+                        for crd in agents modelconfigs toolservers; do
+                          for i in $(seq 1 60); do
+                            [ "$(kubectl get crd $crd.kagent.dev -o jsonpath='{.status.conditions[?(@.type=="Established")].status}' 2>/dev/null)" = "True" ] && break
+                            sleep 5
+                          done
+                        done
+                        KAGENT_OK=false
+                        for attempt in 1 2 3 4; do
+                          rm -rf "$HOME/.kube/cache" "$HOME/.kube/http-cache" /root/.kube/cache /root/.kube/http-cache 2>/dev/null
+                          if helm upgrade -i kagent oci://ghcr.io/kagent-dev/kagent/helm/kagent -n kagent --version "$KAGENT_VERSION" -f "$DIR/kagent-values.yaml"; then
+                            KAGENT_OK=true
+                            break
+                          fi
+                          echo "Status: kagent install attempt $attempt failed, retrying"
+                          helm uninstall kagent -n kagent >/dev/null 2>&1
+                          sleep 20
+                        done
+                        [ "$KAGENT_OK" = "true" ] || fail "kagent install failed"
+                        kubectl -n kagent rollout status deployment/kagent-controller --timeout=600s || fail "kagent controller not ready"
+
+                        echo "Status: Giving kagent a gateway key and exposing its A2A endpoint through the gateway"
+                        KAGENT_KEY=$(kubectl -n $NS get secret runai-api-keys -o jsonpath='{.data.kagent}' | base64 -d)
+                        kubectl -n kagent create secret generic runai-gateway-key --from-literal=OPENAI_API_KEY="$KAGENT_KEY" \
+                          --dry-run=client -o yaml | kubectl apply -f -
+                        kubectl -n $NS get secret runai-api-keys -o json \
+                          | jq 'del(.metadata.namespace,.metadata.uid,.metadata.resourceVersion,.metadata.creationTimestamp,.metadata.ownerReferences) | .metadata.namespace="kagent"' \
+                          | kubectl apply -f - || fail "could not copy the API keys to the kagent namespace"
+                        kubectl apply -f "$DIR/kagent-expose.yaml" || fail "could not expose kagent through the gateway"
+                        if kubectl get crd servicemonitors.monitoring.coreos.com >/dev/null 2>&1; then
+                          kubectl apply -f "$DIR/kagent-monitoring.yaml" || echo "Status: kagent-monitoring.yaml failed (continuing)"
+                        fi
+                      fi
+
+                      echo "Status: agentgateway is ready at http://$GW_IP:8080 (https://$GW_IP:8443)"
+                      echo "Success: done"
+                      AGW_EOF_4
+                      cat > /tmp/agw/gateway.yaml <<'AGW_EOF_5'
+                      # Day-1 gateway for the blueprint: proxy parameters, Gateway (http 8080 + https 8443),
+                      # the model-header and frontend-limits policies. Derived from resources/gateway.yaml
+                      # WITHOUT the draft price catalog (modelCatalog) so an untested block cannot stop the
+                      # Gateway from being programmed. NOTE: no dollar-brace sequences in this file.
+                      ---
+                      apiVersion: agentgateway.dev/v1alpha1
+                      kind: AgentgatewayParameters
+                      metadata:
+                        name: agentgateway-proxy-params
+                        namespace: vmware-vks-agentgateway-system
+                      spec:
+                        deployment:
+                          spec:
+                            template:
+                              spec:
+                                securityContext:
+                                  seccompProfile:
+                                    type: RuntimeDefault
+                      ---
+                      apiVersion: gateway.networking.k8s.io/v1
+                      kind: Gateway
+                      metadata:
+                        name: agentgateway-proxy
+                        namespace: vmware-vks-agentgateway-system
+                      spec:
+                        gatewayClassName: agentgateway
+                        infrastructure:
+                          parametersRef:
+                            group: agentgateway.dev
+                            kind: AgentgatewayParameters
+                            name: agentgateway-proxy-params
+                        listeners:
+                          - name: http
+                            port: 8080
+                            protocol: HTTP
+                            allowedRoutes:
+                              namespaces:
+                                from: All
+                          - name: https
+                            port: 8443
+                            protocol: HTTPS
+                            tls:
+                              mode: Terminate
+                              certificateRefs:
+                                - kind: Secret
+                                  name: agentgateway-tls
+                            allowedRoutes:
+                              namespaces:
+                                from: All
+                      ---
+                      apiVersion: agentgateway.dev/v1alpha1
+                      kind: AgentgatewayPolicy
+                      metadata:
+                        name: model-header
+                        namespace: vmware-vks-agentgateway-system
+                      spec:
+                        targetRefs:
+                          - group: gateway.networking.k8s.io
+                            kind: Gateway
+                            name: agentgateway-proxy
+                        traffic:
+                          phase: PreRouting
+                          transformation:
+                            request:
+                              set:
+                                - name: x-model
+                                  value: 'json(request.body).model'
+                      ---
+                      apiVersion: agentgateway.dev/v1alpha1
+                      kind: AgentgatewayPolicy
+                      metadata:
+                        name: frontend-limits
+                        namespace: vmware-vks-agentgateway-system
+                      spec:
+                        targetRefs:
+                          - group: gateway.networking.k8s.io
+                            kind: Gateway
+                            name: agentgateway-proxy
+                        frontend:
+                          http:
+                            maxBufferSize: 104857600
+                      AGW_EOF_5
+                      cat > /tmp/agw/security.yaml <<'AGW_EOF_6'
+                      # API key authentication for the routes that serve models (/v1/*) and MCP (/mcp).
+                      # Part of the kustomization in this directory.
+                      #
+                      # Clients send `Authorization: Bearer <key>` (the default location, so Open WebUI's
+                      # API key field works as-is). Strict = a request without a valid key gets 401.
+                      #
+                      # Keys live in a Secret, NOT in this file. Create it BEFORE applying (each entry is one
+                      # key; the entry name is just a label, the value is the key itself):
+                      #   ../create-api-keys.ps1      (PowerShell)   or   ../create-api-keys.sh
+                      # which generate random keys and create/update the Secret. By hand:
+                      #   kubectl create secret generic runai-api-keys -n vmware-vks-agentgateway-system `
+                      #     --from-literal=open-webui=<key1> --from-literal=team-a=<key2>
+                      # Newer docs also allow a JSON value ({"key": "...", "metadata": {...}}) or a sha256
+                      # `keyHash`; the plain string form is the one shown in all versions of the docs.
+                      #
+                      # Covered: runai-models (/v1/chat/completions and the rest of /v1) and mcp (/mcp).
+                      # NOT covered: /v1/models (models-list route; it only lists model names). To protect it
+                      # too, add a targetRef for the models-list route.
+                      # One policy on both routes means one shared key list. apiKeyAuthentication is a
+                      # different field from rateLimit, so it merges with the runai-limits-* policies instead
+                      # of replacing them, and it is separate from the MCP tool filter (mcp-tool-access).
+                      # MCP clients must send the same Authorization header. Tested on 1.3.1.
+                      apiVersion: agentgateway.dev/v1alpha1
+                      kind: AgentgatewayPolicy
+                      metadata:
+                        name: runai-api-keys
+                        namespace: vmware-vks-agentgateway-system
+                      spec:
+                        targetRefs:
+                          - group: gateway.networking.k8s.io
+                            kind: HTTPRoute
+                            name: runai-models
+                          - group: gateway.networking.k8s.io
+                            kind: HTTPRoute
+                            name: mcp
+                        traffic:
+                          apiKeyAuthentication:
+                            mode: Strict
+                            secretRef:
+                              name: runai-api-keys
+                      AGW_EOF_6
+                      cat > /tmp/agw/monitoring.yaml <<'AGW_EOF_7'
+                      # Metrics for Prometheus (tested on 1.3.1). Part of the kustomization in this
+                      # directory. Needs the Prometheus Operator CRDs, which the Run:ai blueprint installs with
+                      # kube-prometheus-stack in the `monitoring` namespace. Without the CRDs `kubectl apply -k`
+                      # fails on this file; drop it from kustomization.yaml in that case.
+                      #
+                      # What it does: tells the in-cluster Prometheus to scrape the agentgateway proxy on
+                      # :15020/metrics. The metrics include agentgateway_gen_ai_client_token_usage (tokens per
+                      # model and type), which is what the cost estimate in the README is built from.
+                      #
+                      # BEFORE APPLYING, check these (they are guesses until confirmed on the cluster):
+                      #  1. Pod labels: confirmed from `kubectl get pod --show-labels` on this cluster. The proxy
+                      #     pod has gateway.networking.k8s.io/gateway-name=agentgateway-proxy; the controller
+                      #     pod has app.kubernetes.io/name=agentgateway and app.kubernetes.io/instance=agentgateway.
+                      #  2. Which monitors Prometheus accepts. kube-prometheus-stack normally only selects
+                      #     monitors carrying `release: <helm release name>`; the label below assumes the
+                      #     release is named kube-prometheus-stack, as in the blueprint:
+                      #       kubectl get prometheus -n monitoring -o jsonpath='{.items[0].spec.podMonitorSelector}'
+                      #     If that prints {} the label is not needed (it does no harm).
+                      #  3. `portNumber` needs a recent Prometheus Operator. If apply rejects it, name the
+                      #     container port in the proxy pod and use `port: <name>` instead.
+                      # Verify afterwards: Prometheus UI > Status > Targets shows the proxy as UP, and
+                      #   agentgateway_gen_ai_client_token_usage_sum returns data after some chat requests.
+                      apiVersion: monitoring.coreos.com/v1
+                      kind: PodMonitor
+                      metadata:
+                        name: agentgateway-proxy
+                        namespace: vmware-vks-agentgateway-system
+                        labels:
+                          release: kube-prometheus-stack
+                      spec:
+                        selector:
+                          matchLabels:
+                            gateway.networking.k8s.io/gateway-name: agentgateway-proxy   # matches the proxy pod
+                        namespaceSelector:
+                          matchNames:
+                            - vmware-vks-agentgateway-system
+                        podMetricsEndpoints:
+                          - portNumber: 15020
+                            path: /metrics
+                            interval: 30s
+                      ---
+                      # Controller metrics (:9092). Selector from the controller pod's labels; the proxy pod has
+                      # app.kubernetes.io/name=agentgateway-proxy, so this does not select it. Optional: the
+                      # gen_ai token metrics used for the spend estimate come from the proxy above.
+                      apiVersion: monitoring.coreos.com/v1
+                      kind: PodMonitor
+                      metadata:
+                        name: agentgateway-controller
+                        namespace: vmware-vks-agentgateway-system
+                        labels:
+                          release: kube-prometheus-stack
+                      spec:
+                        selector:
+                          matchLabels:
+                            app.kubernetes.io/name: agentgateway
+                            app.kubernetes.io/instance: agentgateway
+                        namespaceSelector:
+                          matchNames:
+                            - vmware-vks-agentgateway-system
+                        podMetricsEndpoints:
+                          - portNumber: 9092
+                            path: /metrics
+                            interval: 30s
+                      AGW_EOF_7
+                      cat > /tmp/agw/kagent-values.yaml <<'AGW_EOF_8'
+                      # Helm values for the kagent chart. `providers: null` stops the chart creating its own
+                      # default ModelConfig and Secret (documented by kagent); the ModelConfigs in kagent.yaml
+                      # point at agentgateway instead.
+                      #   helm install kagent oci://ghcr.io/kagent-dev/kagent/helm/kagent -n kagent --version 0.10.7 -f kagent-values.yaml
+                      # Pinned to 0.10.7: newer charts need an external PostgreSQL and the Substrate component.
+                      providers: null
+                      #
+                      # Controller metrics (0.10.7: off by default). Creates a metrics Service (HTTPS, port 8443,
+                      # needs a ServiceAccount token) and the <fullname>-metrics-reader ClusterRole. The chart has
+                      # no ServiceMonitor in this version; see kagent-monitoring.yaml.
+                      # Tested on 0.10.7: the metrics port is open (a kagent PR reported some versions never opened it).
+                      controller:
+                        metrics:
+                          enabled: true
+                      AGW_EOF_8
+                      cat > /tmp/agw/kagent-expose.yaml <<'AGW_EOF_9'
+                      # Exposes kagent agents outside the cluster through the existing agentgateway Gateway.
+                      # Apply INSIDE the VKS cluster after kagent is installed:
+                      #   kubectl apply -f kagent-expose.yaml
+                      #
+                      # Clients call (A2A):
+                      #   http://<gateway-ip>:8080/api/a2a/kagent/<agent-name>/
+                      # The agent card should be under that path at /.well-known/agent-card.json
+                      # (controller Service: kagent-controller, port 8083).
+                      #
+                      # The Gateway listener allows routes from all namespaces, so the route lives in `kagent`
+                      # next to its Service (no ReferenceGrant needed).
+                      #
+                      # kagent has NO authentication of its own. Anyone who can reach this route can run agents
+                      # (and their Kubernetes tools). Do not leave it open: enable the API-key policy below.
+                      # Tested: the agent card is served through the gateway with a valid key (invalid key = rejected). message/send not yet tested.
+                      ---
+                      apiVersion: gateway.networking.k8s.io/v1
+                      kind: HTTPRoute
+                      metadata:
+                        name: kagent-a2a
+                        namespace: kagent
+                      spec:
+                        parentRefs:
+                          - name: agentgateway-proxy
+                            namespace: vmware-vks-agentgateway-system
+                        rules:
+                          - matches:
+                              - path:
+                                  type: PathPrefix
+                                  value: /api/a2a
+                            backendRefs:
+                              - name: kagent-controller
+                                port: 8083
+                      ---
+                      # API keys for the route. A policy and its Secret must be in the namespace of the route,
+                      # so copy the gateway's key Secret into `kagent` first (same keys as /v1 and /mcp):
+                      #   kubectl get secret runai-api-keys -n vmware-vks-agentgateway-system -o json |
+                      #     jq 'del(.metadata.namespace,.metadata.uid,.metadata.resourceVersion,.metadata.creationTimestamp)' |
+                      #     kubectl apply -n kagent -f -
+                      # PowerShell (no jq):
+                      #   $s = kubectl get secret runai-api-keys -n vmware-vks-agentgateway-system -o json | ConvertFrom-Json
+                      #   $s.metadata = @{ name = "runai-api-keys"; namespace = "kagent" }
+                      #   $s | ConvertTo-Json -Depth 10 | kubectl apply -f -
+                      # or create a separate key just for agents:
+                      #   kubectl create secret generic kagent-api-keys -n kagent --from-literal=client1=<key>
+                      # (then change secretRef.name below). Clients send: Authorization: Bearer <key>
+                      apiVersion: agentgateway.dev/v1alpha1
+                      kind: AgentgatewayPolicy
+                      metadata:
+                        name: kagent-api-keys
+                        namespace: kagent
+                      spec:
+                        targetRefs:
+                          - group: gateway.networking.k8s.io
+                            kind: HTTPRoute
+                            name: kagent-a2a
+                        traffic:
+                          apiKeyAuthentication:
+                            mode: Strict
+                            secretRef:
+                              name: runai-api-keys
+                      AGW_EOF_9
+                      cat > /tmp/agw/kagent-monitoring.yaml <<'AGW_EOF_10'
+                      # Prometheus scraping for kagent. Apply INSIDE the VKS cluster after enabling
+                      # controller.metrics in kagent-values.yaml (helm upgrade, see ../README.md "kagent"):
+                      #   kubectl apply -f kagent-monitoring.yaml
+                      #
+                      # Needs the Prometheus Operator CRDs (kube-prometheus-stack in `monitoring`, same as
+                      # resources/monitoring.yaml). Names below come from `kubectl get svc,clusterrole,sa` on this
+                      # cluster: Service kagent-controller-metrics (8443, HTTPS), Service kagent-tools-metrics
+                      # (8085, plain HTTP), ClusterRole kagent-metrics-reader, Prometheus ServiceAccount
+                      # kube-prometheus-stack-prometheus in `monitoring`.
+                      #
+                      # The controller endpoint is HTTPS and requires a ServiceAccount token: the binding below
+                      # lets Prometheus's ServiceAccount read it, and the ServiceMonitor sends the token and skips
+                      # certificate verification (the certificate is self-signed).
+                      # Tested: both targets are UP (up{namespace="kagent"} returns 1 for the controller and the tools). Verify: Prometheus UI > Status > Targets (pools serviceMonitor/kagent/...).
+                      ---
+                      apiVersion: rbac.authorization.k8s.io/v1
+                      kind: ClusterRoleBinding
+                      metadata:
+                        name: kagent-metrics-reader-prometheus
+                      roleRef:
+                        apiGroup: rbac.authorization.k8s.io
+                        kind: ClusterRole
+                        name: kagent-metrics-reader
+                      subjects:
+                        - kind: ServiceAccount
+                          name: kube-prometheus-stack-prometheus
+                          namespace: monitoring
+                      ---
+                      # Controller (HTTPS :8443). The Service's port is named `https` (checked on the cluster); an
+                      # unauthenticated curl to it returns "unauthorized", so the port is open and a token is needed.
+                      # bearerTokenFile is deprecated in newer operators but still accepted; if apply rejects it,
+                      # switch to `authorization` with a Secret.
+                      apiVersion: monitoring.coreos.com/v1
+                      kind: ServiceMonitor
+                      metadata:
+                        name: kagent-controller
+                        namespace: kagent
+                        labels:
+                          release: kube-prometheus-stack
+                      spec:
+                        selector:
+                          matchLabels:
+                            app.kubernetes.io/name: kagent
+                            app.kubernetes.io/component: controller
+                        namespaceSelector:
+                          matchNames:
+                            - kagent
+                        endpoints:
+                          - port: https
+                            path: /metrics
+                            scheme: https
+                            interval: 30s
+                            bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+                            tlsConfig:
+                              insecureSkipVerify: true
+                      ---
+                      # Tool server (plain HTTP :8085): metrics for the Kubernetes tool calls.
+                      apiVersion: monitoring.coreos.com/v1
+                      kind: ServiceMonitor
+                      metadata:
+                        name: kagent-tools
+                        namespace: kagent
+                        labels:
+                          release: kube-prometheus-stack
+                      spec:
+                        selector:
+                          matchLabels:
+                            app.kubernetes.io/name: kagent-tools
+                            app.kubernetes.io/component: metrics
+                        namespaceSelector:
+                          matchNames:
+                            - kagent
+                        endpoints:
+                          - targetPort: 8085
+                            path: /metrics
+                            interval: 30s
+                      AGW_EOF_10
+                      # <<< agw-toolkit
+                      bash /tmp/agw/bootstrap.sh
+              restartPolicy: Never
+              volumes:
+                - name: cluster-kubeconfig-volume
+                  secret:
+                    secretName: k8s-cluster-runai-${env.shortDeploymentId}-kubeconfig
+                    items:
+                      - key: value
+                        path: k8s-cluster-kubeconfig-admin
+      wait:
+        conditions:
+          - indicatesFailure: false
+            status: 'True'
+            type: Complete
+        fields:
+          - indicatesFailure: true
+            path: status.failed
+            value: '1'
+        executionLogs:
+          progressMessagePattern: Status:\s*(.*)
+          failureMessagePattern: Failure:\s*(.*)
 outputs:
   __deploymentOverview:
     value: |-
@@ -1397,3 +2240,15 @@ outputs:
       #### Inference Support
 
       If `enableInference` was left on, Knative Serving and LeaderWorkerSet were installed so the "Inference" workload type works. Inference URLs follow `https://<workload-name>-<project-namespace>.<cluster domain>`. With the default nip.io cluster domain these resolve automatically; with a custom `runaiClusterDomain`, add a wildcard DNS record (`*.<domain>`) pointing at the ingress-nginx LoadBalancer IP.
+
+      #### AI Gateway (agentgateway) and kagent
+
+      The agentgateway add-on is installed on this cluster (requested on the Supervisor, then configured by `agentgateway-install-job-*`), with an OpenAI-compatible endpoint on the LoadBalancer IP of the `agentgateway-proxy` Service (http 8080, https 8443 with a self-signed certificate). If `Install kagent` was on, kagent runs in the `kagent` namespace and its A2A endpoint is served through the gateway at `/api/a2a/kagent/<agent>/`.
+
+      ```
+      kubectl --kubeconfig {{resource.cluster.object.metadata.name}}-kubeconfig -n vmware-vks-agentgateway-system get svc agentgateway-proxy
+      # API keys (entries: admin, kagent):
+      kubectl --kubeconfig {{resource.cluster.object.metadata.name}}-kubeconfig -n vmware-vks-agentgateway-system get secret runai-api-keys -o jsonpath='{.data.admin}' | base64 -d
+      ```
+
+      The gateway starts with **no models**. Add models, providers, limits, API keys and MCP servers with the "AI Gateway" day-2 blueprints (see `AI-Gateway-*.yaml`), pointing them at this cluster's name `{{resource.cluster.object.metadata.name}}`.

@@ -1,0 +1,14 @@
+# Helm values for the kagent chart. `providers: null` stops the chart creating its own
+# default ModelConfig and Secret (documented by kagent); the ModelConfigs in kagent.yaml
+# point at agentgateway instead.
+#   helm install kagent oci://ghcr.io/kagent-dev/kagent/helm/kagent -n kagent --version 0.10.7 -f kagent-values.yaml
+# Pinned to 0.10.7: newer charts need an external PostgreSQL and the Substrate component.
+providers: null
+#
+# Controller metrics (0.10.7: off by default). Creates a metrics Service (HTTPS, port 8443,
+# needs a ServiceAccount token) and the <fullname>-metrics-reader ClusterRole. The chart has
+# no ServiceMonitor in this version; see kagent-monitoring.yaml.
+# Tested on 0.10.7: the metrics port is open (a kagent PR reported some versions never opened it).
+controller:
+  metrics:
+    enabled: true

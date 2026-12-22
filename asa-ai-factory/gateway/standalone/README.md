@@ -2,7 +2,7 @@
 
 Helm values for solo.io's [agentgateway](https://agentgateway.dev) standalone chart,
 v1.7.0, configured to route LLM traffic to a model served internally by PAIS Model
-Runtime (see [`../blueprints/Deploy-Model-Endpoint.yaml`](../blueprints/Deploy-Model-Endpoint.yaml)),
+Runtime (see [`../../../workshop/blueprints/Deploy-Model-Endpoint.yaml`](../../../workshop/blueprints/Deploy-Model-Endpoint.yaml)),
 with the built-in admin UI enabled on its own port.
 
 ## Install

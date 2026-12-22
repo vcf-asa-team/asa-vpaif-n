@@ -1,0 +1,34 @@
+# Exposes the in-cluster Prometheus (kube-prometheus-stack, `monitoring` namespace) so a
+# Grafana in ANOTHER cluster can use it as a datasource. DRAFT, UNTESTED, and deliberately
+# NOT listed in kustomization.yaml: apply it on purpose with
+#   kubectl apply -f prometheus-expose.yaml
+# and remove it with `kubectl delete -f prometheus-expose.yaml`.
+#
+# SECURITY: Prometheus has no authentication, and anyone who can reach this address can
+# read ALL its metrics (vLLM, Run:ai, the cluster) and run expensive queries. Restrict it:
+# set loadBalancerSourceRanges to the Grafana cluster's egress address(es) below (how the
+# vSphere/NSX load balancer on this cluster honours that field is untested), and/or
+# firewall the address. Prefer remote_write (push) if you do not want any inbound access.
+#
+# This is a second Service next to the chart's own ClusterIP one, so nothing in the
+# kube-prometheus-stack release changes. The selector must match the Prometheus pod; copy
+# it from the chart's Service instead of trusting the labels below:
+#   kubectl get svc kube-prometheus-stack-prometheus -n monitoring -o jsonpath='{.spec.selector}'
+# After applying: kubectl get svc prometheus-external -n monitoring   (EXTERNAL-IP)
+# Grafana datasource (in the other cluster): Prometheus, URL http://<EXTERNAL-IP>:9090
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus-external
+  namespace: monitoring
+spec:
+  type: LoadBalancer
+  selector:
+    app.kubernetes.io/name: prometheus                                  # CHECK
+    operator.prometheus.io/name: kube-prometheus-stack-prometheus       # CHECK
+  ports:
+    - name: http
+      port: 9090
+      targetPort: 9090
+  # loadBalancerSourceRanges:        # uncomment and set to the Grafana cluster's address(es)
+  #   - 203.0.113.10/32

@@ -1,0 +1,80 @@
+# Self-signed HTTPS for the gateway (client -> gateway TLS termination), the cert-manager way.
+# Needs cert-manager in the VKS cluster (check: kubectl get crd certificates.cert-manager.io).
+# NO cert-manager (the case on the test cluster)? Use create-self-signed-cert.ps1 in this
+# directory instead: it makes the same Secret with openssl.
+#
+# Apply BEFORE (or right after) the Gateway gets its `https` listener (resources/gateway.yaml):
+#   kubectl apply -f tls/tls.yaml
+#   kubectl get certificate,secret -n vmware-vks-agentgateway-system   # agentgateway-tls READY
+#
+# Chain: a self-signed issuer signs a CA (agentgateway-ca); the CA signs the gateway
+# certificate and stores it in Secret agentgateway-tls (tls.crt, tls.key, ca.crt). Clients
+# trust ca.crt once; renewing the gateway certificate does not change the CA.
+# The Secret must be in the Gateway's namespace (otherwise add a ReferenceGrant).
+#
+# EDIT the SANs: the certificate is only valid for names/IPs listed here. Add your real DNS
+# name if you have one. UNTESTED.
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: agentgateway-selfsigned
+  namespace: vmware-vks-agentgateway-system
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: agentgateway-ca
+  namespace: vmware-vks-agentgateway-system
+spec:
+  isCA: true
+  commonName: agentgateway-ca
+  secretName: agentgateway-ca
+  duration: 87600h        # 10 years
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    name: agentgateway-selfsigned
+    kind: Issuer
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: agentgateway-ca
+  namespace: vmware-vks-agentgateway-system
+spec:
+  ca:
+    secretName: agentgateway-ca
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: agentgateway-tls
+  namespace: vmware-vks-agentgateway-system
+spec:
+  secretName: agentgateway-tls
+  commonName: agentgateway-proxy
+  duration: 8760h         # 1 year
+  renewBefore: 720h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  dnsNames:
+    - agentgateway-proxy.vmware-vks-agentgateway-system.svc.cluster.local
+    - agentgateway-proxy.vmware-vks-agentgateway-system.svc
+    # - agentgateway.pse.lab        # add the DNS name clients will use
+  ipAddresses:
+    - 192.168.16.154                # the gateway LoadBalancer address
+  issuerRef:
+    name: agentgateway-ca
+    kind: Issuer
+---
+# Alternative without cert-manager (run once; needs openssl; requires OpenSSL 1.1.1+ for -addext):
+#   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 365 \
+#     -keyout tls.key -out tls.crt -subj "/CN=agentgateway-proxy" \
+#     -addext "subjectAltName=IP:192.168.16.154,DNS:agentgateway-proxy.vmware-vks-agentgateway-system.svc.cluster.local"
+#   kubectl create secret tls agentgateway-tls -n vmware-vks-agentgateway-system --cert=tls.crt --key=tls.key
+# Here the certificate itself is what clients must trust (there is no separate CA).

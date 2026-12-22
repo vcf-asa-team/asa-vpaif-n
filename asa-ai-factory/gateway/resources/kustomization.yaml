@@ -4,7 +4,9 @@
 # Remove everything:  kubectl delete -k .
 # One topic only:     kubectl apply -f mcp.yaml   /   kubectl delete -f mcp.yaml
 # security.yaml needs the runai-api-keys Secret first (../create-api-keys.ps1 or .sh);
-# to drop a topic from `-k`, comment its line out below.
+# monitoring.yaml needs the Prometheus Operator CRDs; prometheus-expose.yaml is NOT in the
+# list on purpose (it opens Prometheus to the network). To drop a topic from `-k`, comment
+# its line out below.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
@@ -12,3 +14,4 @@ resources:
   - models.yaml
   - mcp.yaml
   - security.yaml
+  - monitoring.yaml     # needs the Prometheus Operator CRDs (kube-prometheus-stack)

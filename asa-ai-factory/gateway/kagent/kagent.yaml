@@ -1,0 +1,73 @@
+# kagent wired to the Run:ai models through agentgateway. Apply INSIDE the VKS cluster
+# AFTER installing kagent (see ../README.md "kagent"):
+#   helm install kagent-crds oci://ghcr.io/kagent-dev/kagent/helm/kagent-crds -n kagent --create-namespace
+#   helm install kagent oci://ghcr.io/kagent-dev/kagent/helm/kagent -n kagent --version 0.10.7 -f kagent-values.yaml
+#   kubectl apply -f kagent.yaml
+# (pin --version 0.10.7 on both charts, see ../README.md "kagent")
+#
+# Not in resources/ on purpose: it is a different namespace and a different product, so the
+# `kubectl apply -k resources` step does not touch it.
+#
+# Field names checked against the kagent docs (kagent.dev/v1alpha2 API reference).
+# UNTESTED against a live cluster.
+---
+# The key kagent sends to the gateway. Use a key from create-api-keys.(sh|ps1) when
+# security.yaml (runai-api-keys) is applied; otherwise any non-empty string works.
+# Better: create it with kubectl instead of committing a real value:
+#   kubectl create secret generic runai-gateway-key -n kagent --from-literal=OPENAI_API_KEY=sk-...
+apiVersion: v1
+kind: Secret
+metadata:
+  name: runai-gateway-key
+  namespace: kagent
+stringData:
+  OPENAI_API_KEY: replace-me
+---
+# One ModelConfig per model. `model` must equal the name the gateway routes on
+# (x-model header, set from the request body). baseUrl is the in-cluster gateway Service;
+# confirm the name with `kubectl get svc -n vmware-vks-agentgateway-system`.
+apiVersion: kagent.dev/v1alpha2
+kind: ModelConfig
+metadata:
+  name: runai-llama-3-3b
+  namespace: kagent
+spec:
+  provider: OpenAI
+  model: meta-llama/Llama-3.2-3B-Instruct
+  apiKeySecret: runai-gateway-key
+  apiKeySecretKey: OPENAI_API_KEY
+  openAI:
+    baseUrl: http://agentgateway-proxy.vmware-vks-agentgateway-system.svc.cluster.local:8080/v1
+---
+apiVersion: kagent.dev/v1alpha2
+kind: ModelConfig
+metadata:
+  name: runai-llama-3-1b
+  namespace: kagent
+spec:
+  provider: OpenAI
+  model: meta-llama/Llama-3.2-1B-Instruct
+  apiKeySecret: runai-gateway-key
+  apiKeySecretKey: OPENAI_API_KEY
+  openAI:
+    baseUrl: http://agentgateway-proxy.vmware-vks-agentgateway-system.svc.cluster.local:8080/v1
+---
+# The gateway's MCP endpoint (tool filter from mcp.yaml applies: only the allowed tools
+# are visible). If /mcp is protected by runai-api-keys, kagent must send the key: uncomment
+# headersFrom and check how the gateway expects it (apiKeyAuthentication `location`,
+# default Authorization: Bearer <key>).
+apiVersion: kagent.dev/v1alpha2
+kind: RemoteMCPServer
+metadata:
+  name: agentgateway-mcp
+  namespace: kagent
+spec:
+  description: MCP tools exposed through agentgateway (web_search, fetch_page_content, create_diagram) # required by the CRD
+  url: http://agentgateway-proxy.vmware-vks-agentgateway-system.svc.cluster.local:8080/mcp
+  protocol: STREAMABLE_HTTP
+  # headersFrom:
+  #   - name: Authorization
+  #     valueFrom:
+  #       type: Secret
+  #       name: runai-gateway-key
+  #       key: AUTHORIZATION   # this Secret key would hold the full value "Bearer sk-..."

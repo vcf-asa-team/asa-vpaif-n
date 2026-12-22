@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>agentgateway on VKS in front of Run:ai</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!--
+  Self-contained slide deck, no external files or network needed. Open in a browser.
+  Keys: Right/Space/PageDown = next, Left/PageUp = previous, Home/End, F = fullscreen,
+        N = show/hide speaker notes, G = slide overview. Click the left/right edge to move.
+  PDF export: use the browser's Print > Save as PDF (one slide per page).
+-->
+<style>
+  :root {
+    --navy:#0B1F33; --navy2:#173A52; --ice:#EAF2F6; --white:#fff;
+    --teal:#0FA39A; --amber:#F59E0B; --blue:#3B82F6; --red:#DC4A4A; --slate:#64748B;
+  }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  html, body { height:100%; background:#050f1a; overflow:hidden; font-family:Calibri,"Segoe UI",Arial,sans-serif; color:var(--navy); }
+  #stage { position:absolute; left:50%; top:50%; width:1280px; height:720px; transform-origin:center center; }
+  .slide { position:absolute; inset:0; display:none; padding:56px 72px; background:var(--white); overflow:hidden; }
+  .slide.active { display:block; }
+  .slide.dark { background:var(--navy); color:var(--white); }
+  h1,h2,h3 { font-family:Cambria,Georgia,serif; }
+  h2 { font-size:42px; margin-bottom:34px; line-height:1.1; }
+  h3 { font-size:24px; margin-bottom:10px; }
+  p, li { font-size:21px; line-height:1.4; }
+  ul { list-style:none; }
+  li { position:relative; padding-left:22px; margin-bottom:12px; }
+  li::before { content:""; position:absolute; left:0; top:11px; width:8px; height:8px; border-radius:50%; background:var(--teal); }
+  .dark li::before { background:var(--amber); }
+  .title-slide { display:none; flex-direction:column; justify-content:center; }
+  .title-slide.active { display:flex; }
+  .title-slide h1 { font-size:60px; line-height:1.1; margin-bottom:22px; }
+  .title-slide p { font-size:26px; color:var(--ice); }
+  .row { display:flex; gap:28px; }
+  .card { background:var(--ice); border-radius:14px; padding:26px 28px; flex:1; }
+  .card.teal { background:var(--teal); color:#fff; }
+  .card.teal li::before { background:#fff; }
+  .badge { display:inline-flex; width:42px; height:42px; border-radius:50%; align-items:center; justify-content:center; background:var(--teal); color:#fff; font-weight:bold; font-size:20px; margin-bottom:14px; }
+  .badge.amber { background:var(--amber); }
+  .tag { display:inline-block; padding:5px 16px; border-radius:20px; font-size:15px; font-weight:bold; color:#fff; background:var(--amber); letter-spacing:.5px; }
+  .tag.teal { background:var(--teal); } .tag.red { background:var(--red); }
+  pre { background:var(--navy); color:#fff; border-radius:12px; padding:22px 26px; font-family:"Courier New",monospace; font-size:17px; line-height:1.5; white-space:pre-wrap; }
+  .lead { font-size:26px; font-weight:bold; color:var(--teal); margin-top:30px; }
+  .muted { color:var(--slate); font-size:18px; }
+  .flow { display:flex; align-items:stretch; gap:0; }
+  .box { background:var(--ice); border-radius:14px; padding:22px 24px; display:flex; flex-direction:column; justify-content:center; text-align:center; font-weight:bold; font-size:21px; flex:1; }
+  .box.teal { background:var(--teal); color:#fff; }
+  .box.left { text-align:left; align-items:flex-start; justify-content:flex-start; }
+  .box.left h3 { margin-bottom:12px; }
+  .box.teal li::before { background:#fff; }
+  .arr { width:56px; display:flex; align-items:center; justify-content:center; color:var(--slate); font-size:34px; flex:none; }
+  .stat { font-family:Cambria,Georgia,serif; font-size:62px; font-weight:bold; line-height:1; margin:12px 0; }
+  .chip { display:inline-block; font-family:"Courier New",monospace; font-weight:bold; font-size:18px; color:#fff; background:var(--blue); border-radius:30px; padding:10px 24px; margin-right:14px; }
+  .grid3 { display:grid; grid-template-columns:repeat(3,1fr); gap:24px; }
+  .grid2 { display:grid; grid-template-columns:repeat(2,1fr); gap:22px; }
+  .item { display:flex; gap:20px; align-items:center; background:var(--ice); border-radius:14px; padding:20px 24px; }
+  .item .badge { margin:0; flex:none; }
+  .item h3 { font-size:23px; margin:0 0 4px; } .item p { font-size:18px; }
+  .pill { display:block; text-align:center; color:#fff; border-radius:30px; padding:9px; font-weight:bold; font-size:19px; margin-bottom:16px; }
+  .cols { display:flex; gap:48px; align-items:flex-start; }
+  #hud { position:fixed; bottom:10px; right:16px; color:#7f93a6; font-size:14px; z-index:5; font-family:Calibri,Arial,sans-serif; }
+  #notes { position:fixed; left:0; right:0; bottom:0; background:rgba(5,15,26,.96); color:#e6eef4; padding:18px 40px 22px; font-size:19px; line-height:1.45; display:none; z-index:6; border-top:2px solid var(--teal); max-height:34vh; overflow:auto; }
+  #notes.show { display:block; }
+  #notes b { color:var(--amber); }
+  #overview { position:fixed; inset:0; background:rgba(5,15,26,.97); display:none; z-index:8; overflow:auto; padding:30px; grid-template-columns:repeat(4,1fr); gap:14px; align-content:start; }
+  #overview.show { display:grid; }
+  #overview div { background:#10283d; color:#fff; border-radius:8px; padding:14px; font-size:15px; cursor:pointer; min-height:72px; border:2px solid transparent; }
+  #overview div:hover, #overview div.cur { border-color:var(--teal); }
+  #overview span { color:var(--amber); font-weight:bold; margin-right:6px; }
+  @media print {
+    html, body { overflow:visible; background:#fff; }
+    #stage { position:static; transform:none !important; width:auto; height:auto; }
+    .slide { display:block !important; position:relative; width:1280px; height:720px; page-break-after:always; }
+    #hud, #notes, #overview { display:none !important; }
+    @page { size:1280px 720px; margin:0; }
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+
+<!-- 1 Title -->
+<section class="slide dark title-slide" data-title="Title" data-notes="Welcome. Goal: show how agentgateway gives us a single OpenAI-compatible endpoint in front of the Llama models served by Run:ai, plus MCP tools, with controls and visibility. About 25 minutes with live demos.">
+  <h1>One front door for Run:ai models and MCP tools</h1>
+  <p>agentgateway on VKS: routing, limits, keys, guardrails and cost visibility</p>
+</section>
+
+<!-- 2 Problem -->
+<section class="slide" data-title="Why a gateway" data-notes="Run:ai serves each model on its own Knative endpoint. Clients need one URL, access control, limits and visibility. The gateway adds those without changing the models.">
+  <h2>Why a gateway in front of Run:ai</h2>
+  <div class="row">
+    <div class="card"><div class="badge amber">1</div><h3>One URL per model today</h3><p>Each model is its own Knative host. Every client must know them all.</p></div>
+    <div class="card"><div class="badge amber">2</div><h3>No shared controls</h3><p>No API keys, no rate or token limits, no PII filter in front of the models.</p></div>
+    <div class="card"><div class="badge amber">3</div><h3>No usage visibility</h3><p>Who is calling what, how many tokens, and what would it cost?</p></div>
+  </div>
+  <p class="lead">agentgateway: an OpenAI-compatible gateway that also fronts MCP servers, running as a VKS add-on.</p>
+</section>
+
+<!-- 3 Architecture -->
+<section class="slide" data-title="Architecture" data-notes="Walk left to right. Two clusters: the add-on controller is installed on the Supervisor with an AddonInstall; the Gateway, routes, backends and policies are applied in the VKS guest cluster with kubectl apply -k resources. Traffic: client to Gateway on port 8080, then Kourier to the Run:ai model pod.">
+  <h2>Architecture: clients, gateway, models</h2>
+  <div class="flow" style="height:370px">
+    <div class="box left"><h3>Clients</h3><ul><li>Open WebUI</li><li>kagent agents</li><li>curl and apps</li></ul></div>
+    <div class="arr">&#10132;</div>
+    <div class="box teal left" style="flex:1.5"><h3>agentgateway &nbsp;:8080</h3><ul><li>Route by model (body to header)</li><li>API keys</li><li>Request and token limits</li><li>Prompt guard (PII)</li><li>Metrics on :15020</li></ul></div>
+    <div class="arr">&#10132;</div>
+    <div style="flex:1; display:flex; flex-direction:column; gap:20px;">
+      <div class="box left" style="flex:1"><h3 style="font-size:20px">Run:ai models (Kourier)</h3><p style="font-weight:normal;font-size:19px">llama-3-1b<br>llama-3-3b</p></div>
+      <div class="box left" style="flex:1"><h3 style="font-size:20px">MCP servers</h3><p style="font-weight:normal;font-size:19px">web-search<br>draw.io</p></div>
+    </div>
+  </div>
+  <p class="muted" style="margin-top:22px">Controller: installed on the Supervisor (AddonInstall). Gateway, routes, backends, policies: applied in the VKS guest cluster.</p>
+</section>
+
+<!-- 4 Demo 1 -->
+<section class="slide" data-title="Demo 1: one URL" data-notes="Demo: list models, then send the same chat request to each model. Explain the gateway reads the model field from the JSON body, copies it to an x-model header before route matching, and each route rule matches on that header. Show the fallback by sending an unknown model name: it goes to llama-3-1b.">
+  <h2>Demo 1: one URL, many models</h2>
+  <div class="cols">
+    <div style="flex:1"><span class="tag">LIVE DEMO</span>
+      <ul style="margin-top:26px"><li>GET /v1/models lists both Llamas</li><li>Same request, change only "model"</li><li>Gateway routes on the body's model field</li><li>Unknown model falls back to llama-3-1b</li></ul></div>
+    <pre style="flex:1.15">curl $GW/v1/models
+
+curl $GW/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"meta-llama/
+       Llama-3.2-3B-Instruct",
+       "messages":[{"role":"user",
+       "content":"Hello"}]}'</pre>
+  </div>
+</section>
+
+<!-- 5 Demo 2 -->
+<section class="slide" data-title="Demo 2: limits" data-notes="Demo: send a burst of requests at the 3B model until you see 429. Then the 1B model, which has a higher limit. Caveats: local limits are per proxy replica and shared by all callers, there is no per-user limit in this version. Token budgets are charged after the response, so the request that crosses the line still succeeds.">
+  <h2>Demo 2: limits per model</h2>
+  <span class="tag">LIVE DEMO</span>
+  <div class="row" style="margin-top:26px">
+    <div class="card" style="flex:.8"><h3>llama-3-3b</h3><div class="stat" style="color:var(--blue)">30 / min</div><p class="muted">burst 5, 10,000 tokens/min</p></div>
+    <div class="card" style="flex:.8"><h3>llama-3-1b</h3><div class="stat" style="color:var(--teal)">60 / min</div><p class="muted">burst 10, 20,000 tokens/min</p></div>
+    <ul style="flex:1.2; padding-top:6px"><li>Each model targets its own route rule (sectionName)</li><li>Request 31 inside a minute returns 429</li><li>Tested: 80 requests, 65 got 200 and 15 got 429</li><li>Per proxy replica, shared by all callers</li></ul>
+  </div>
+</section>
+
+<!-- 6 Demo 3 -->
+<section class="slide" data-title="Demo 3: MCP" data-notes="Demo: initialize, then tools/list. The MCP servers offer more tools, but a policy allows only web_search, fetch_page_content and create_diagram, and everything else is hidden from tools/list. failureMode FailOpen keeps the others working if one MCP server is down; FailClosed returns an error. The target must be routable from the proxy pod: 192.168.x was not, 172.30.x was.">
+  <h2>Demo 3: MCP tools through the gateway</h2>
+  <span class="tag">LIVE DEMO</span>
+  <div class="flow" style="height:130px; margin-top:26px">
+    <div class="box">MCP client</div><div class="arr">&#10132;</div>
+    <div class="box teal">/mcp + tool filter</div><div class="arr">&#10132;</div>
+    <div class="box" style="font-size:19px">web-search + draw.io<br><span style="font-weight:normal;font-size:16px">two targets, one backend</span></div>
+  </div>
+  <h3 style="margin-top:34px">Tools exposed</h3>
+  <div><span class="chip">web_search</span><span class="chip">fetch_page_content</span><span class="chip">create_diagram</span></div>
+  <p class="muted" style="margin-top:28px">FailOpen: one server down, the rest still work. &nbsp; FailClosed: surfaces the error.</p>
+</section>
+
+<!-- 7 Security -->
+<section class="slide" data-title="Security" data-notes="API keys: the create-api-keys script generates keys and stores them in a Secret; without a key the gateway returns 401. Tested and working. Prompt guard: built-in regex detectors for email, phone, credit card, SSN and Canadian SIN reject the request with 422 before it reaches the model. Tested and working. A webhook guard can call a local safety model later.">
+  <h2>Security: API keys and prompt guard</h2>
+  <div class="row">
+    <div class="card" style="min-height:400px"><h3>API keys &nbsp;<span class="tag teal">TESTED</span></h3>
+      <ul style="margin-top:22px"><li>Keys generated by script, stored in a Secret</li><li>Covers /v1 and /mcp</li><li>No key: 401. Valid key: 200</li><li>Models list stays open</li></ul></div>
+    <div class="card" style="min-height:400px"><h3>Prompt guard (PII) &nbsp;<span class="tag teal">TESTED</span></h3>
+      <ul style="margin-top:22px"><li>Built-in detectors: email, phone, credit card, SSN, SIN</li><li>Action: Reject, returns 422 with a message</li><li>Mask available for non-streamed responses</li><li>Next: a local guard model through a webhook</li></ul></div>
+  </div>
+</section>
+
+<!-- 8 Observability -->
+<section class="slide" data-title="Observability" data-notes="Show the proxy metrics endpoint on 15020, then the Grafana dashboard. The dashboard converts token counts into estimated dollars with price variables; the rates are placeholders. It needs the PodMonitor applied and Grafana able to reach Prometheus. The reason label on the request metric is unconfirmed, so those panels may show a single series.">
+  <h2>Observability: usage and estimated spend</h2>
+  <div class="grid3">
+    <div class="card"><h3>Estimated spend</h3><p>Tokens times a price per million, by model</p></div>
+    <div class="card"><h3>Requests by model</h3><p>Totals and per 5 minutes</p></div>
+    <div class="card"><h3>Requests by HTTP status</h3><p>200, 401, 429 and 5xx</p></div>
+    <div class="card"><h3>Requests by reason</h3><p>Label not yet confirmed</p></div>
+    <div class="card"><h3>Token usage</h3><p>Input and output tokens per second</p></div>
+    <div class="card"><h3>Averages</h3><p>Tokens per request, requests per second</p></div>
+  </div>
+  <p class="muted" style="margin-top:24px">Rates are placeholders, so spend is an estimate. Needs the PodMonitor and Grafana access to Prometheus.</p>
+</section>
+
+<!-- 9 kagent -->
+<section class="slide" data-title="kagent" data-notes="kagent runs agents in the cluster and treats the gateway as an OpenAI-compatible provider through a ModelConfig with openAI.baseUrl. The agent here uses the Kubernetes tools from the kagent tool server. The agent is also exposed outside the cluster through the gateway over A2A, protected by an API key, and an Open WebUI function lists it as a model. Tested end to end. Caveats: Llama 1B and 3B are weak at tool calling, and agents make many LLM calls so limits trip quickly. Substrate (sandboxed agents) is not enabled yet.">
+  <h2>kagent: agents on Run:ai models</h2>
+  <span class="tag teal">TESTED</span>
+  <div class="flow" style="height:100px; margin:22px 0 8px">
+    <div class="box" style="font-size:17px">Open WebUI<br>(Pipe function)</div><div class="arr">&#10132;</div>
+    <div class="box teal" style="font-size:17px">agentgateway<br>/api/a2a + API key</div><div class="arr">&#10132;</div>
+    <div class="box" style="font-size:17px">kagent agent<br>+ k8s tools</div>
+  </div>
+  <div class="flow" style="height:100px; margin:8px 0 22px">
+    <div class="box" style="font-size:17px">kagent agent</div><div class="arr">&#10132;</div>
+    <div class="box" style="font-size:17px">ModelConfig<br>+ gateway key</div><div class="arr">&#10132;</div>
+    <div class="box teal" style="font-size:17px">agentgateway<br>/v1, limits, metrics</div><div class="arr">&#10132;</div>
+    <div class="box" style="font-size:17px">Run:ai model</div>
+  </div>
+  <ul><li>One ModelConfig per model, pointing at the in-cluster gateway /v1</li><li>Agents are reachable from outside the cluster through the gateway (A2A), with an API key</li><li>Watch out: small Llamas are weak at tool calling</li><li>Watch out: agents make many calls, so limits trip quickly</li></ul>
+</section>
+
+<!-- 10 Status -->
+<section class="slide" data-title="Where things stand" data-notes="Be upfront. Tested items were confirmed live. Items not yet tested are drafted from docs and the CRD schema. Per-API-key limits need an external Redis-backed rate limit service and are not available yet.">
+  <h2>Where things stand</h2>
+  <div class="grid3">
+    <div class="card"><span class="pill" style="background:var(--teal)">Tested</span><ul><li>Routing by model and fallback</li><li>/v1/models</li><li>Per-model request limits</li><li>MCP backend and tool filter</li><li>Regex prompt guard</li><li>API keys and per-model token limits</li><li>PodMonitor and Grafana dashboard</li><li>kagent agent, A2A exposure, Open WebUI function</li></ul></div>
+    <div class="card"><span class="pill" style="background:var(--amber)">Drafted, untested</span><ul><li>Cost catalog (placeholder rates)</li><li>kagent Substrate (sandboxed agents)</li></ul></div>
+    <div class="card"><span class="pill" style="background:var(--red)">Not available yet</span><ul><li>Per-API-key limits (needs Redis rate-limit service)</li><li>Model-based guard (needs a webhook service)</li><li>Upstream TLS</li></ul></div>
+  </div>
+</section>
+
+<!-- 11 Next steps -->
+<section class="slide" data-title="Next steps" data-notes="Close with what we would do next and invite discussion.">
+  <h2>Next steps</h2>
+  <div class="grid2">
+    <div class="item"><div class="badge">1</div><div><h3>Per-key limits</h3><p>Redis-backed global rate limiting by API key</p></div></div>
+    <div class="item"><div class="badge">2</div><div><h3>Real pricing</h3><p>Replace placeholder rates in the cost catalog</p></div></div>
+    <div class="item"><div class="badge">3</div><div><h3>Local guard model</h3><p>Webhook that calls a safety model on Run:ai</p></div></div>
+    <div class="item"><div class="badge">4</div><div><h3>Larger models</h3><p>Better tool calling for kagent and Open WebUI</p></div></div>
+    <div class="item"><div class="badge">5</div><div><h3>TLS</h3><p>Encrypt client and upstream connections</p></div></div>
+    <div class="item"><div class="badge">6</div><div><h3>More MCP servers</h3><p>Add targets and tool filters</p></div></div>
+  </div>
+</section>
+
+<!-- 12 Close -->
+<section class="slide dark title-slide" data-title="Questions" data-notes="Open for questions. All YAML, scripts and the Grafana dashboard are in the repo.">
+  <h1>Questions</h1>
+  <p>Files and setup steps: asa-ai-factory/gateway/README.md</p>
+</section>
+
+</div>
+<div id="notes"></div>
+<div id="overview"></div>
+<div id="hud"></div>
+
+<script>
+(function () {
+  var slides = Array.prototype.slice.call(document.querySelectorAll('.slide'));
+  var stage = document.getElementById('stage'), notes = document.getElementById('notes'),
+      hud = document.getElementById('hud'), ov = document.getElementById('overview');
+  var cur = 0;
+
+  function fit() {
+    var s = Math.min(window.innerWidth / 1280, window.innerHeight / 720);
+    stage.style.transform = 'translate(-50%,-50%) scale(' + s + ')';
+  }
+  function show(i) {
+    cur = Math.max(0, Math.min(slides.length - 1, i));
+    slides.forEach(function (el, k) { el.classList.toggle('active', k === cur); });
+    notes.innerHTML = '<b>Speaker notes:</b> ' + (slides[cur].getAttribute('data-notes') || '');
+    hud.textContent = (cur + 1) + ' / ' + slides.length;
+    history.replaceState(null, '', '#' + (cur + 1));
+  }
+  function buildOverview() {
+    ov.innerHTML = '';
+    slides.forEach(function (el, k) {
+      var d = document.createElement('div');
+      d.className = k === cur ? 'cur' : '';
+      d.innerHTML = '<span>' + (k + 1) + '</span>' + (el.getAttribute('data-title') || '');
+      d.onclick = function () { ov.classList.remove('show'); show(k); };
+      ov.appendChild(d);
+    });
+  }
+  document.addEventListener('keydown', function (e) {
+    var k = e.key;
+    if (k === 'ArrowRight' || k === ' ' || k === 'PageDown' || k === 'Enter') { e.preventDefault(); show(cur + 1); }
+    else if (k === 'ArrowLeft' || k === 'PageUp' || k === 'Backspace') { e.preventDefault(); show(cur - 1); }
+    else if (k === 'Home') show(0);
+    else if (k === 'End') show(slides.length - 1);
+    else if (k === 'n' || k === 'N') notes.classList.toggle('show');
+    else if (k === 'g' || k === 'G') { buildOverview(); ov.classList.toggle('show'); }
+    else if (k === 'Escape') ov.classList.remove('show');
+    else if (k === 'f' || k === 'F') { if (document.fullscreenElement) document.exitFullscreen(); else document.documentElement.requestFullscreen(); }
+  });
+  document.addEventListener('click', function (e) {
+    if (e.target.closest('#overview') || e.target.closest('#notes')) return;
+    if (e.clientX > window.innerWidth * 0.5) show(cur + 1); else show(cur - 1);
+  });
+  window.addEventListener('resize', fit);
+  fit();
+  show((parseInt(location.hash.slice(1), 10) || 1) - 1);
+})();
+</script>
+</body>
+</html>

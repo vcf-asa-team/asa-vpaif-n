@@ -180,6 +180,25 @@ spec:
     #   defaults:
     #     - field: max_tokens
     #       value: 1024
+    #
+    # Prompt guard with the built-in PII detectors (UNTESTED here; shape from the
+    # agentgateway Kubernetes docs, 2.2.x). Also a child of `ai:`. Keep it in THIS policy:
+    # a second policy that sets backend.ai could replace `routes` instead of merging.
+    # Values are capitalized (Reject/Mask, CreditCard...) unlike the UI's YAML view.
+    #   promptGuard:
+    #     request:
+    #       - regex:
+    #           action: Reject
+    #           builtins: [Email, PhoneNumber, CreditCard, Ssn, CaSin]
+    #         response:
+    #           statusCode: 422
+    #           message: "Request blocked: personal data (PII) detected in the prompt."
+    #     # Response side: Mask only works on non-streamed responses; with "stream": true
+    #     # matched text passes through unmodified. Use Reject for streams.
+    #     response:
+    #       - regex:
+    #           action: Mask
+    #           builtins: [CreditCard, Ssn]
 ---
 # Rate and token limits per model. Policies that set `rateLimit` at the same or a
 # more specific level replace each other (no deep merge), so keep every entry for a

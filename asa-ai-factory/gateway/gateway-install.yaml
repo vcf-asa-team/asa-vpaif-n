@@ -3,7 +3,7 @@
 # agentgateway.1.3.1 (add-on v3.8).
 #
 # Apply on the SUPERVISOR, in the Supervisor namespace that holds the VKS cluster:
-#   kubectl apply -f gateway-install.yaml -n <supervisor-namespace>
+#   kubectl apply -f addonconfig.yaml
 #   kubectl get clusteraddon <cluster-name>-agentgateway      # verify install
 #
 # Naming rules from the guide:
@@ -12,10 +12,8 @@
 #
 # This installs only the controller and CRDs (into vmware-vks-agentgateway-system).
 # The schema rejects unknown helmValues keys, and has no `config:` block, so the
-# Gateway, model backends, routes, MCP servers and policies are separate resources:
-# see resources/ (gateway.yaml, models.yaml, mcp.yaml), applied INSIDE the VKS cluster
-# afterwards with `kubectl apply -k resources`. The addons.kubernetes.vmware.com CRDs
-# used here exist only on the Supervisor, so this file is not applied on the guest cluster.
+# model connection, routes and policies are separate resources - see
+# gateway-resources.yaml, applied inside the VKS cluster afterwards.
 #
 # Equivalent VCF CLI flow (not used here):
 #   vcf addon available get agentgateway -v <version> -o agentgateway-values.yaml
@@ -46,8 +44,7 @@ spec:
         limits:
           cpu: "1"
           memory: 512Mi
-      # Only for routing to in-cluster InferencePool workloads (Gateway API Inference
-      # Extension). Not needed for the Knative/Run:ai model backends or MCP servers here.
+      # Only for routing to in-cluster InferencePool workloads, not PAIS over HTTPS.
       inferenceExtension:
         enabled: false
       # Turn on if the Prometheus Operator CRDs exist (controller :9092, proxy :15020).
@@ -67,7 +64,7 @@ spec:
   # agentgateway.1.3.1-789. Uncomment to pin the release (field shape unverified).
   # releaseRef:
   #   name: agentgateway.1.3.1-789
-  clusters:a
+  clusters:
     - selector:
         matchLabels:
           cluster.x-k8s.io/cluster-name: k8s-cluster-3780b1c52e

@@ -1,0 +1,79 @@
+# TEST ONLY: validate VCF Automation (VCF SSO) OIDC tokens at the gateway, on a SEPARATE route
+# so the working API-key route (runai-models) is untouched. Not in resources/ on purpose.
+#
+# Issuer and keys come from https://rp-r170-env3-auto.pse.lab/oidc/.well-known/openid-configuration:
+#   issuer   https://rp-r170-env3-auto.pse.lab/oidc      (must equal the token's iss exactly)
+#   jwks_uri https://rp-r170-env3-auto.pse.lab/oidc/oauth2/jwks
+# The issuer has a private certificate, so the keys are pasted in (inline) instead of fetched
+# by the gateway. Inline keys do not follow key rotation: re-run the apply below if the IdP
+# rotates its signing key (symptom: valid tokens suddenly get 401).
+#
+# Apply (PowerShell) - substitutes the live key set for __JWKS__:
+#   $jwks = (curl.exe -sk https://rp-r170-env3-auto.pse.lab/oidc/oauth2/jwks)
+#   (Get-Content oidc/oidc-test.yaml -Raw).Replace('__JWKS__', $jwks) | kubectl apply -f - --kubeconfig .\runai-asa-kubeconfig.yaml
+#
+# Test: POST http://<gateway-ip>:8080/oidc-test/chat/completions (body = a normal chat request
+# for model meta-llama/Llama-3.2-3B-Instruct) with `Authorization: Bearer <access token>`.
+#   no token or bad token -> 401;  valid token -> 200 from the 3B model.
+#
+# TESTED: valid VCFA token -> 200 from the 3B model; no token and bad token -> 401. Not yet tested: a token that fails the role/org rule (expect 403), and expiry. Open points:
+#  - Token source: oidc/get-token.ps1 exchanges a VCFA API token (-Org pais) for a 1 hour JWT.
+#    From a real token: iss matches the issuer below, aud 922f4a12-..., roles
+#    ["Organization Administrator","DSM"], org_name pais, no groups.
+#  - Assumes the CEL list in matchExpressions is AND-ed; if both rules must not be required
+#    together, drop one. The claim-based rules are untested until the first call.
+#  - This route has no runai-routes (backend.ai) policy; if the AI backend rejects the path or
+#    tokens are not counted, copy that policy's `routes` to this route.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: oidc-test
+  namespace: vmware-vks-agentgateway-system
+spec:
+  parentRefs:
+    - name: agentgateway-proxy
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /oidc-test
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            hostname: llama-3-3b.runai-asa-project.svc.cluster.local
+            path:
+              type: ReplacePrefixMatch
+              replacePrefixMatch: /v1
+      backendRefs:
+        - group: agentgateway.dev
+          kind: AgentgatewayBackend
+          name: llama-3-3b
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: oidc-jwt
+  namespace: vmware-vks-agentgateway-system
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: oidc-test
+  traffic:
+    jwtAuthentication:
+      mode: Strict
+      providers:
+        - issuer: https://rp-r170-env3-auto.pse.lab/oidc
+          audiences: ["922f4a12-82c9-4440-8466-f1b1faca0675"]
+          jwks:
+            inline: '__JWKS__'
+    # Restrict by role and org (CEL on the validated claims). The token has no groups
+    # (number_of_groups 0); roles is a list, org_name a string. Tighten or change the roles
+    # to match who should get model access.
+    authorization:
+      action: Require
+      policy:
+        matchExpressions:
+          - "has(jwt.org_name) && jwt.org_name == 'pais'"
+          - "has(jwt.roles) && ('DSM' in jwt.roles || 'Organization Administrator' in jwt.roles)"
